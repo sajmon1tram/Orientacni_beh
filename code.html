@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="cs">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Orienťák Offline</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <div id="busy-overlay" class="overlay hidden">
+    <div class="overlay-card">
+      <div class="spinner"></div>
+      <p id="busy-text">Zpracovávám…</p>
+    </div>
+  </div>
+
+  <!-- 1. ÚVODNÍ OBRAZOVKA -->
+  <main id="view-home" class="view active">
+    <div class="container narrow">
+      <header class="hero">
+        <img src="./icon.svg" alt="Ikona lampionu" class="hero-icon" width="64" height="64">
+        <h1>Orienťák Offline</h1>
+        <p class="subtitle">Offline mapa z Mapy.com, focení kontrol bez QR kódu a okamžitý report v cíli.</p>
+      </header>
+
+      <section class="card">
+        <div class="badge-row">
+          <span id="race-badge" class="badge badge-muted">Načítám závod…</span>
+          <button id="btn-refresh-race" class="btn-link" type="button">Aktualizovat</button>
+        </div>
+        <h2 id="race-title-home" class="race-title">Žádný závod zatím nenačten</h2>
+        <p id="race-meta-home" class="muted small">Nahraj <code>race.json</code> + mapu do repozitáře nebo použij Editor trati níže.</p>
+
+        <div class="field">
+          <label for="nickname">Tvoje přezdívka</label>
+          <input id="nickname" type="text" maxlength="40" placeholder="např. Šimon" autocomplete="nickname">
+        </div>
+
+        <button id="btn-start" class="btn btn-primary btn-block" type="button" disabled>Start závodu</button>
+        <button id="btn-resume" class="btn btn-accent btn-block hidden" type="button">Pokračovat v rozběhnutém závodu</button>
+      </section>
+
+      <section class="card stack-sm">
+        <button id="btn-import-race" class="btn btn-secondary btn-block" type="button">Načíst soubor závodu (.json)</button>
+        <input id="import-race-input" type="file" accept=".json,application/json" hidden>
+        <button id="btn-open-editor" class="btn btn-secondary btn-block" type="button">Editor trati (pro pořadatele)</button>
+        <button id="btn-install-pwa" class="btn btn-outline btn-block hidden" type="button">Přidat aplikaci na plochu</button>
+      </section>
+
+      <p id="home-note" class="muted tiny center">
+        Na iPhonu přidej aplikaci přes <strong>Sdílet → Přidat na plochu</strong>, aby systém nevyčistil offline data.
+      </p>
+    </div>
+  </main>
+
+  <!-- 2. REŽIM BĚŽCE -->
+  <section id="view-race" class="view view-fullscreen">
+    <header class="race-topbar">
+      <div class="topbar-group">
+        <span id="race-timer" class="mono timer">00:00</span>
+        <span id="race-progress" class="badge badge-info">0/0</span>
+      </div>
+      <div class="topbar-group">
+        <span id="gps-badge" class="badge badge-muted">GPS…</span>
+        <button id="btn-wakelock" class="icon-btn" type="button" title="Udržet displej zapnutý">☀</button>
+        <button id="btn-finish-run" class="btn btn-danger btn-sm" type="button">Cíl</button>
+      </div>
+    </header>
+
+    <div class="map-stage" id="race-map-stage">
+      <div class="map-viewport" id="race-map-viewport">
+        <img id="race-map-img" alt="Mapa závodu" draggable="false">
+        <div id="race-markers-layer" class="markers-layer"></div>
+      </div>
+      <div class="map-controls">
+        <button id="btn-r-zoom-in" class="map-btn" type="button" aria-label="Přiblížit">+</button>
+        <button id="btn-r-zoom-out" class="map-btn" type="button" aria-label="Oddálit">−</button>
+        <button id="btn-r-fit" class="map-btn" type="button" aria-label="Celá mapa">⤢</button>
+        <button id="btn-r-gps" class="map-btn" type="button" aria-label="Moje poloha">◎</button>
+      </div>
+    </div>
+
+    <aside id="race-drawer" class="drawer">
+      <button id="btn-toggle-drawer" class="drawer-handle" type="button">
+        <span>Kontroly</span>
+        <span class="muted small">klepni pro sbalení / rozbalení</span>
+      </button>
+      <div id="controls-list" class="controls-list"></div>
+    </aside>
+
+    <input id="camera-input" type="file" accept="image/*" capture="environment" hidden>
+  </section>
+
+  <!-- 3. CÍL A SDÍLENÍ VÝSLEDKŮ -->
+  <main id="view-finish" class="view">
+    <div class="container narrow">
+      <header class="finish-head">
+        <span class="badge badge-ok">Závod dokončen</span>
+        <h1 id="finish-title">Výsledky</h1>
+        <p id="finish-sub" class="muted"></p>
+      </header>
+
+      <section class="stats-grid">
+        <div class="stat-card"><span class="stat-val mono" id="stat-time">00:00</span><span class="stat-lbl">Celkový čas</span></div>
+        <div class="stat-card"><span class="stat-val" id="stat-found">0/0</span><span class="stat-lbl">Kontroly</span></div>
+        <div class="stat-card"><span class="stat-val text-ok" id="stat-ok">0</span><span class="stat-lbl">OK</span></div>
+        <div class="stat-card"><span class="stat-val text-warn" id="stat-flag">0</span><span class="stat-lbl">K ověření</span></div>
+      </section>
+
+      <section class="card stack-sm">
+        <button id="btn-share-html" class="btn btn-primary btn-block" type="button">Sdílet report s fotkami (.html)</button>
+        <button id="btn-download-html" class="btn btn-secondary btn-block" type="button">Stáhnout report (.html)</button>
+        <button id="btn-copy-text" class="btn btn-secondary btn-block" type="button">Kopírovat text pro WhatsApp</button>
+        <button id="btn-download-json" class="btn btn-outline btn-block" type="button">Stáhnout data (.json)</button>
+      </section>
+
+      <section class="card">
+        <h3>Přehled kontrol</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>Kontrola</th><th>Čas</th><th>Mezičas</th><th>GPS</th><th>Stav</th></tr>
+            </thead>
+            <tbody id="finish-table-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>Fotky z kontrol</h3>
+        <div id="finish-gallery" class="gallery"></div>
+      </section>
+
+      <button id="btn-new-run" class="btn btn-outline btn-block" type="button">Zpět na úvod / Nový běh</button>
+    </div>
+  </main>
+
+  <!-- 4. EDITOR TRATI (POŘADATEL) -->
+  <main id="view-editor" class="view">
+    <div class="container wide">
+      <header class="editor-head">
+        <div>
+          <h1>Editor trati</h1>
+          <p class="muted small">Nahraj obrázek z Mapy.com, zkalibruj 2 body, naklikej kontroly a vyexportuj <code>race.json</code>.</p>
+        </div>
+        <div class="topbar-group">
+          <button id="btn-ed-load-current" class="btn btn-secondary btn-sm" type="button">Načíst aktuální závod</button>
+          <button id="btn-ed-back" class="btn btn-outline btn-sm" type="button">← Zpět</button>
+        </div>
+      </header>
+
+      <div class="editor-grid">
+        <div class="editor-panel stack">
+          <section class="card stack-sm">
+            <h3>1. Nastavení závodu</h3>
+            <div class="field">
+              <label for="ed-title">Název závodu</label>
+              <input id="ed-title" type="text" value="Nový orientační běh">
+            </div>
+            <div class="row-2">
+              <div class="field">
+                <label for="ed-code">Kód</label>
+                <input id="ed-code" type="text" value="TRAT-1">
+              </div>
+              <div class="field">
+                <label for="ed-radius">Tolerance GPS (m)</label>
+                <input id="ed-radius" type="number" min="5" max="200" value="30">
+              </div>
+            </div>
+            <div class="row-2">
+              <div class="field">
+                <label for="ed-mode">Režim trati</label>
+                <select id="ed-mode">
+                  <option value="ordered">Pevné pořadí (klasika)</option>
+                  <option value="scorelauf">Libovolné (Scorelauf)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ed-map-file">Soubor mapy na GitHubu</label>
+                <input id="ed-map-file" type="text" value="mapa.jpg">
+              </div>
+            </div>
+            <label class="checkbox-row">
+              <input id="ed-show-gps" type="checkbox" checked>
+              <span>Zobrazovat běžci jeho modrou GPS tečku na mapě</span>
+            </label>
+          </section>
+
+          <section class="card stack-sm">
+            <h3>2. Mapa z Mapy.com</h3>
+            <p class="muted tiny">Na počítači v Mapy.com zvol <em>Stáhnout jako obrázek</em> a nahraj soubor sem.</p>
+            <input id="ed-map-upload" type="file" accept="image/*">
+            <span id="ed-map-status" class="badge badge-muted">Mapa ještě není nahraná</span>
+          </section>
+
+          <section class="card stack-sm">
+            <h3>3. Kalibrace 2 známými body</h3>
+            <p class="muted tiny">Přepni režim níže, klikni na výraznou křižovatku/roh na obrázku a vlož její GPS z Mapy.com (stačí pravý klik → Co je zde?).</p>
+
+            <div class="mode-pills">
+              <button id="btn-mode-cal-a" class="pill active" type="button">Kliknout bod A</button>
+              <button id="btn-mode-cal-b" class="pill" type="button">Kliknout bod B</button>
+              <button id="btn-mode-control" class="pill" type="button">+ Přidat kontrolu</button>
+            </div>
+
+            <div class="field">
+              <label for="cal-a-gps">GPS bodu A <span id="cal-a-px" class="muted tiny">(nevybrán)</span></label>
+              <input id="cal-a-gps" type="text" placeholder="např. 49.5461234N, 15.3512345E">
+            </div>
+            <div class="field">
+              <label for="cal-b-gps">GPS bodu B <span id="cal-b-px" class="muted tiny">(nevybrán)</span></label>
+              <input id="cal-b-gps" type="text" placeholder="např. 49.5389012N, 15.3678901E">
+            </div>
+            <button id="btn-calc-cal" class="btn btn-secondary btn-sm" type="button">Vypočítat kalibraci</button>
+            <span id="ed-cal-status" class="badge badge-muted">Zatím nezkalibrováno</span>
+
+            <details class="tiny-details">
+              <summary>Ruční zadání rohů (SZ a JV)</summary>
+              <div class="row-2">
+                <div class="field"><label for="ed-nw-lat">SZ šířka (lat)</label><input id="ed-nw-lat" type="number" step="any"></div>
+                <div class="field"><label for="ed-nw-lon">SZ délka (lon)</label><input id="ed-nw-lon" type="number" step="any"></div>
+              </div>
+              <div class="row-2">
+                <div class="field"><label for="ed-se-lat">JV šířka (lat)</label><input id="ed-se-lat" type="number" step="any"></div>
+                <div class="field"><label for="ed-se-lon">JV délka (lon)</label><input id="ed-se-lon" type="number" step="any"></div>
+              </div>
+              <button id="btn-apply-manual-bounds" class="btn btn-outline btn-sm" type="button">Použít rohy</button>
+            </details>
+          </section>
+
+          <section class="card stack-sm">
+            <h3>4. Kontroly (<span id="ed-controls-count">0</span>)</h3>
+            <p class="muted tiny">Přepni výše na <strong>+ Přidat kontrolu</strong> a klikej přímo do mapy.</p>
+            <div id="ed-controls-list" class="ed-controls-list"></div>
+          </section>
+
+          <section class="card stack-sm">
+            <h3>5. Export a test</h3>
+            <button id="btn-ed-export-gh" class="btn btn-primary btn-block" type="button">Stáhnout race.json (pro GitHub Pages)</button>
+            <button id="btn-ed-export-bundle" class="btn btn-secondary btn-block" type="button">Stáhnout celý balíček i s mapou (.json)</button>
+            <button id="btn-ed-test" class="btn btn-accent btn-block" type="button">Otestovat hned v režimu běžce</button>
+          </section>
+        </div>
+
+        <div class="editor-map-wrap">
+          <div class="map-stage editor-stage" id="ed-map-stage">
+            <div class="map-viewport" id="ed-map-viewport">
+              <img id="ed-map-img" alt="Mapa v editoru" draggable="false">
+              <div id="ed-markers-layer" class="markers-layer"></div>
+            </div>
+            <div class="map-controls">
+              <button id="btn-e-zoom-in" class="map-btn" type="button">+</button>
+              <button id="btn-e-zoom-out" class="map-btn" type="button">−</button>
+              <button id="btn-e-fit" class="map-btn" type="button">⤢</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
