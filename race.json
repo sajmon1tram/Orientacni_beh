@@ -7,111 +7,49 @@
   "mapyLayer": "outdoor",
   "showPlayerGps": true,
   "defaultRadiusMeters": 30,
+  "uploadUrl": "https://script.google.com/macros/s/AKfycbwzW5wZFCOmLhCD8ALH7pVcwCSUR2AVxJC3fVzJJ-OuWObd63yIxYOeH-zL5Fyd5RQerA/exec",
+  "uploadPinRequired": true,
   "controls": [
     {
       "id": 1,
       "code": "K1",
       "name": "Kontrola 1",
       "hint": "",
-      "lat": 49.541657,
-      "lon": 15.366493
+      "lat": 49.536785,
+      "lon": 15.363504
     },
     {
       "id": 2,
       "code": "K2",
       "name": "Kontrola 2",
       "hint": "",
-      "lat": 49.542385,
-      "lon": 15.368108
+      "lat": 49.535922,
+      "lon": 15.368051
     },
     {
       "id": 3,
       "code": "K3",
       "name": "Kontrola 3",
       "hint": "",
-      "lat": 49.542309,
-      "lon": 15.369475
+      "lat": 49.533251,
+      "lon": 15.370968
     },
     {
       "id": 4,
       "code": "K4",
       "name": "Kontrola 4",
       "hint": "",
-      "lat": 49.543192,
-      "lon": 15.369605
+      "lat": 49.531219,
+      "lon": 15.374914
     },
     {
       "id": 5,
       "code": "K5",
       "name": "Kontrola 5",
       "hint": "",
-      "lat": 49.542928,
-      "lon": 15.370424
-    },
-    {
-      "id": 6,
-      "code": "K6",
-      "name": "Kontrola 6",
-      "hint": "",
-      "lat": 49.542142,
-      "lon": 15.370896
-    },
-    {
-      "id": 7,
-      "code": "K7",
-      "name": "Kontrola 7",
-      "hint": "",
-      "lat": 49.543707,
-      "lon": 15.373095
-    },
-    {
-      "id": 8,
-      "code": "K8",
-      "name": "Kontrola 8",
-      "hint": "",
-      "lat": 49.543617,
-      "lon": 15.373905
-    },
-    {
-      "id": 9,
-      "code": "K9",
-      "name": "Kontrola 9",
-      "hint": "",
-      "lat": 49.544062,
-      "lon": 15.373834
-    },
-    {
-      "id": 10,
-      "code": "K10",
-      "name": "Kontrola 10",
-      "hint": "",
-      "lat": 49.545112,
-      "lon": 15.372065
-    },
-    {
-      "id": 11,
-      "code": "K11",
-      "name": "Kontrola 11",
-      "hint": "",
-      "lat": 49.545731,
-      "lon": 15.369191
-    },
-    {
-      "id": 12,
-      "code": "K12",
-      "name": "Kontrola 12",
-      "hint": "",
-      "lat": 49.543749,
-      "lon": 15.368172
-    },
-    {
-      "id": 13,
-      "code": "K13",
-      "name": "Kontrola 13",
-      "hint": "",
-      "lat": 49.543541,
-      "lon": 15.367652
+      "lat": 49.537314,
+      "lon": 15.377702
     }
   ],
-  "updatedAt": "2027-01-01T11:00:53.014Z"
+  "updatedAt": "2027-01-01T11:27:53.899Z"
 }
