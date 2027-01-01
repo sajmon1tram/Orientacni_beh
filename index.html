@@ -6,7 +6,8 @@
   <meta name="theme-color" content="#0f172a">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Orienťák Offline</title>
+  <meta name="apple-mobile-web-app-title" content="Orientační běh">
+  <title>Orientační běh</title>
   <link rel="manifest" href="./manifest.json">
   <link rel="icon" type="image/svg+xml" href="./icon.svg">
   <link rel="apple-touch-icon" href="./icon.svg">
@@ -286,8 +287,13 @@
           </section>
 
           <section class="card stack-sm">
-            <h3>3. Kontroly (<span id="ed-controls-count">0</span>)</h3>
-            <p id="ed-controls-tip" class="muted tiny">Kliknutím přímo do mapy přidáš novou kontrolu. Klepnutím na její číslo v seznamu se na ni mapa vycentruje.</p>
+            <h3>3. Start, kontroly (<span id="ed-controls-count">0</span>) a cíl</h3>
+            <div class="mode-pills place-pills">
+              <button id="btn-place-start" class="pill pill-start" type="button">△ Start</button>
+              <button id="btn-place-control" class="pill active" type="button">+ Kontrola</button>
+              <button id="btn-place-finish" class="pill pill-finish" type="button">◎ Cíl</button>
+            </div>
+            <p id="ed-controls-tip" class="muted tiny">Zvol Start, + Kontrola nebo Cíl a klikni přímo do mapy. Klepnutím na položku v seznamu se na ni mapa vycentruje.</p>
             <div id="ed-controls-list" class="ed-controls-list"></div>
           </section>
 

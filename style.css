@@ -459,3 +459,56 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   .editor-map-area { height: 55dvh; min-height: 320px; }
   .stats-grid { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* Start a Cíl — markery, tlačítka v editoru a řádky v seznamu */
+.map-marker.start-marker,
+.map-marker.finish-marker {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 0;
+  min-width: 32px;
+  width: 32px;
+  height: 32px;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.55));
+}
+.map-marker.leaflet-special-marker {
+  position: static;
+  transform: none;
+  width: 32px;
+  height: 32px;
+}
+
+.pill.pill-start.active {
+  background: #16a34a;
+  border-color: #16a34a;
+  color: #fff;
+}
+.pill.pill-finish.active {
+  background: #be123c;
+  border-color: #be123c;
+  color: #fff;
+}
+
+.ed-ctrl-card.is-start { border-left: 4px solid #16a34a; }
+.ed-ctrl-card.is-finish { border-left: 4px solid #be123c; }
+.ed-controls-list { max-height: 440px; }
+
+.control-item.is-start { border-color: rgba(22, 163, 74, 0.6); }
+.control-item.is-finish { border-color: rgba(190, 18, 60, 0.65); }
+.control-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.point-badge {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 0.8rem;
+  color: #fff;
+  border: 2px solid #fff;
+}
+.point-badge.is-start { background: #16a34a; }
+.point-badge.is-finish { background: #be123c; }

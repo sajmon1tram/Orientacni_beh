@@ -236,6 +236,35 @@ function isRaceOnline(race) {
   return race?.mapSource === 'online-mapy';
 }
 
+function isValidPoint(pt) {
+  return Boolean(pt && isValidLatLon(Number(pt.lat), Number(pt.lon)));
+}
+
+function normalizePoint(pt, fallbackName) {
+  if (!isValidPoint(pt)) return null;
+  return {
+    name: String(pt.name || fallbackName).trim() || fallbackName,
+    hint: String(pt.hint || '').trim(),
+    lat: round6(Number(pt.lat)),
+    lon: round6(Number(pt.lon))
+  };
+}
+
+function getPointMarkerHtml(type) {
+  if (type === 'start') {
+    return '<svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true"><polygon points="18,3 33,31 3,31" fill="#16a34a" stroke="#ffffff" stroke-width="3" stroke-linejoin="round"/><text x="18" y="27" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="800" font-family="system-ui,sans-serif">S</text></svg>';
+  }
+  return '<svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true"><circle cx="18" cy="18" r="15" fill="#be123c" stroke="#ffffff" stroke-width="3"/><circle cx="18" cy="18" r="11" fill="none" stroke="#ffffff" stroke-width="2"/><text x="18" y="22.5" text-anchor="middle" fill="#ffffff" font-size="13" font-weight="800" font-family="system-ui,sans-serif">C</text></svg>';
+}
+
+function getAllRaceLatLngs(race) {
+  const pts = [];
+  if (isValidPoint(race?.start)) pts.push([Number(race.start.lat), Number(race.start.lon)]);
+  (race?.controls || []).forEach((c) => pts.push([c.lat, c.lon]));
+  if (isValidPoint(race?.finish)) pts.push([Number(race.finish.lat), Number(race.finish.lon)]);
+  return pts;
+}
+
 function isRaceReady(race, mapDataUrl) {
   if (!race || !Array.isArray(race.controls) || race.controls.length === 0) return false;
   if (isRaceOnline(race)) {
@@ -882,8 +911,10 @@ const editorState = {
   mapFile: 'mapa.jpg',
   mapDataUrl: null,
   bounds: null,
+  start: null,
+  finish: null,
   controls: [],
-  tool: 'calA',
+  tool: 'control',
   calA: null,
   calB: null,
   ghRepo: 'sajmon1tram/Orientacni_beh',
@@ -1165,12 +1196,23 @@ function initOrUpdateRaceLeaflet() {
 }
 
 function fitRaceLeafletToControls() {
-  if (!raceLeaflet || !activeRun?.race?.controls?.length) return;
-  const pts = activeRun.race.controls.map((c) => [c.lat, c.lon]);
+  if (!raceLeaflet || !activeRun?.race) return;
+  const pts = getAllRaceLatLngs(activeRun.race);
+  if (pts.length === 0) return;
   if (pts.length === 1) {
     raceLeaflet.setView(pts[0], 16);
   } else {
     raceLeaflet.fitBounds(pts, { padding: [45, 45], maxZoom: 17 });
+  }
+}
+
+function focusRacePoint(lat, lon) {
+  if (!activeRun?.race) return;
+  if (isRaceOnline(activeRun.race)) {
+    raceLeaflet?.setView([lat, lon], Math.max(raceLeaflet.getZoom(), 16));
+  } else if (isValidBounds(activeRun.race.bounds)) {
+    const { fx, fy } = gpsToFrac(lat, lon, activeRun.race.bounds);
+    raceMap.centerOnFrac(fx, fy);
   }
 }
 
@@ -1266,6 +1308,28 @@ function renderRaceMarkers() {
     if (!raceLeaflet || !raceLeafletMarkers || !window.L) return;
     raceLeafletMarkers.clearLayers();
 
+    const addSpecialLeaflet = (pt, type, fallbackLabel) => {
+      if (!isValidPoint(pt)) return;
+      const lat = Number(pt.lat);
+      const lon = Number(pt.lon);
+      const icon = L.divIcon({
+        className: '',
+        html: `<div class="map-marker ${type}-marker leaflet-special-marker">${getPointMarkerHtml(type)}</div>`,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16]
+      });
+      L.marker([lat, lon], { icon, zIndexOffset: 200 })
+        .on('click', () => {
+          raceLeaflet.setView([lat, lon], Math.max(raceLeaflet.getZoom(), 16));
+          const title = pt.name || fallbackLabel;
+          showToast(`${fallbackLabel}: ${title !== fallbackLabel ? title : ''}${pt.hint ? (title !== fallbackLabel ? ' — ' : '') + pt.hint : ''}`.replace(/:\s*$/, ''));
+        })
+        .addTo(raceLeafletMarkers);
+    };
+
+    addSpecialLeaflet(activeRun.race.start, 'start', 'Start');
+    addSpecialLeaflet(activeRun.race.finish, 'finish', 'Cíl');
+
     controls.forEach((ctrl, idx) => {
       const check = doneMap.get(ctrl.id);
       const cls = ['map-marker', 'leaflet-ctrl-marker'];
@@ -1302,6 +1366,31 @@ function renderRaceMarkers() {
 
   const layer = $('race-markers-layer');
   layer.innerHTML = '';
+
+  const addSpecialOffline = (pt, type, fallbackLabel) => {
+    if (!isValidPoint(pt) || !isValidBounds(bounds)) return;
+    const lat = Number(pt.lat);
+    const lon = Number(pt.lon);
+    const { fx, fy } = gpsToFrac(lat, lon, bounds);
+    const el = document.createElement('button');
+    el.type = 'button';
+    el.className = `map-marker ${type}-marker`;
+    el.innerHTML = getPointMarkerHtml(type);
+    el.setAttribute('aria-label', fallbackLabel);
+    el.style.left = `${fx * 100}%`;
+    el.style.top = `${fy * 100}%`;
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      raceMap.centerOnFrac(fx, fy);
+      const title = pt.name || fallbackLabel;
+      showToast(`${fallbackLabel}: ${title !== fallbackLabel ? title : ''}${pt.hint ? (title !== fallbackLabel ? ' — ' : '') + pt.hint : ''}`.replace(/:\s*$/, ''));
+    });
+    layer.appendChild(el);
+  };
+
+  addSpecialOffline(activeRun.race.start, 'start', 'Start');
+  addSpecialOffline(activeRun.race.finish, 'finish', 'Cíl');
+
   controls.forEach((ctrl, idx) => {
     const { fx, fy } = gpsToFrac(ctrl.lat, ctrl.lon, bounds);
     const el = document.createElement('button');
@@ -1355,6 +1444,37 @@ function renderRaceControls() {
   const list = $('controls-list');
   list.innerHTML = '';
 
+  const appendSpecialRow = (pt, type, fallbackLabel, badgeChar) => {
+    if (!isValidPoint(pt)) return;
+    const item = document.createElement('div');
+    item.className = `control-item is-${type}`;
+    const left = document.createElement('div');
+    left.className = 'control-left';
+    const badge = document.createElement('span');
+    badge.className = `point-badge is-${type}`;
+    badge.textContent = badgeChar;
+    const info = document.createElement('div');
+    info.className = 'control-info';
+    const label = pt.name || fallbackLabel;
+    info.innerHTML = `
+      <div class="control-name">${escapeHtml(label)}</div>
+      <div class="control-hint">${escapeHtml(pt.hint || (type === 'start' ? 'Startovní bod závodu' : 'Cílový bod závodu'))}</div>
+    `;
+    left.append(badge, info);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-outline btn-sm';
+    btn.textContent = 'Mapa';
+    btn.addEventListener('click', () => {
+      focusRacePoint(Number(pt.lat), Number(pt.lon));
+    });
+    item.append(left, btn);
+    list.appendChild(item);
+  };
+
+  appendSpecialRow(activeRun.race.start, 'start', 'Start', 'S');
+
   controls.forEach((ctrl, idx) => {
     const check = doneMap.get(ctrl.id);
     const isNext = mode === 'ordered' && ctrl.id === nextId;
@@ -1394,6 +1514,8 @@ function renderRaceControls() {
     item.append(info, btn);
     list.appendChild(item);
   });
+
+  appendSpecialRow(activeRun.race.finish, 'finish', 'Cíl', 'C');
 }
 
 async function handlePhotoCaptured(file) {
@@ -1726,6 +1848,8 @@ function loadCurrentIntoEditor() {
   editorState.mapFile = currentRace.mapFile || 'mapa.jpg';
   editorState.mapDataUrl = currentMapDataUrl || null;
   editorState.bounds = currentRace.bounds ? JSON.parse(JSON.stringify(currentRace.bounds)) : null;
+  editorState.start = normalizePoint(currentRace.start, 'Start');
+  editorState.finish = normalizePoint(currentRace.finish, 'Cíl');
   editorState.controls = JSON.parse(JSON.stringify(currentRace.controls || []));
   editorState.calA = null;
   editorState.calB = null;
@@ -1749,7 +1873,7 @@ function ensureEditorLeaflet(forceTiles = false) {
     edLeafletMarkers = L.layerGroup().addTo(edLeaflet);
     edLeaflet.on('click', (e) => {
       if (editorState.mapSource !== 'online-mapy') return;
-      addEditorControl(e.latlng.lat, e.latlng.lng);
+      placeEditorPoint(e.latlng.lat, e.latlng.lng);
     });
   }
 
@@ -1774,12 +1898,42 @@ function ensureEditorLeaflet(forceTiles = false) {
 
   setTimeout(() => {
     edLeaflet.invalidateSize();
-    if (editorState.controls.length > 0 && forceTiles) {
-      const pts = editorState.controls.map((c) => [c.lat, c.lon]);
+    if (forceTiles) {
+      const pts = getAllRaceLatLngs(editorState);
       if (pts.length === 1) edLeaflet.setView(pts[0], 15);
-      else edLeaflet.fitBounds(pts, { padding: [40, 40], maxZoom: 16 });
+      else if (pts.length > 1) edLeaflet.fitBounds(pts, { padding: [40, 40], maxZoom: 16 });
     }
   }, 60);
+}
+
+function placeEditorPoint(lat, lon) {
+  if (editorState.tool === 'start') {
+    const prev = editorState.start;
+    editorState.start = {
+      name: prev?.name || 'Start',
+      hint: prev?.hint || '',
+      lat: round6(lat),
+      lon: round6(lon)
+    };
+    renderEditorMapAndList();
+    setEditorTool('control');
+    showToast('Start umístěn — můžeš ho přetáhnout nebo upravit v seznamu.');
+    return;
+  }
+  if (editorState.tool === 'finish') {
+    const prev = editorState.finish;
+    editorState.finish = {
+      name: prev?.name || 'Cíl',
+      hint: prev?.hint || '',
+      lat: round6(lat),
+      lon: round6(lon)
+    };
+    renderEditorMapAndList();
+    setEditorTool('control');
+    showToast('Cíl umístěn — můžeš ho přetáhnout nebo upravit v seznamu.');
+    return;
+  }
+  addEditorControl(lat, lon);
 }
 
 function addEditorControl(lat, lon) {
@@ -1822,8 +1976,9 @@ function syncEditorInputs() {
   $('ed-map-stage').classList.toggle('hidden', isOnline);
 
   $('ed-controls-tip').textContent = isOnline
-    ? 'Klikni kamkoli do živé mapy Mapy.com a přidej kontrolu. Značku můžeš myší přetáhnout.'
-    : 'Přepni nahoře na "+ Přidat kontrolu" a klikej přímo do obrázku mapy.';
+    ? 'Zvol Start, + Kontrola nebo Cíl a klikni do živé mapy Mapy.com. Značky můžeš přetáhnout.'
+    : 'Po kalibraci zvol Start, + Kontrola nebo Cíl a klikej přímo do obrázku mapy.';
+  setEditorTool(editorState.tool || 'control');
 
   if (isOnline) {
     ensureEditorLeaflet(false);
@@ -1860,6 +2015,9 @@ function setEditorTool(tool) {
   $('btn-mode-cal-a').classList.toggle('active', tool === 'calA');
   $('btn-mode-cal-b').classList.toggle('active', tool === 'calB');
   $('btn-mode-control').classList.toggle('active', tool === 'control');
+  $('btn-place-start').classList.toggle('active', tool === 'start');
+  $('btn-place-control').classList.toggle('active', tool === 'control');
+  $('btn-place-finish').classList.toggle('active', tool === 'finish');
 }
 
 function onEditorMapClick(fx, fy) {
@@ -1875,13 +2033,13 @@ function onEditorMapClick(fx, fy) {
     $('cal-b-px').textContent = `(x:${Math.round(fx * 100)}%, y:${Math.round(fy * 100)}%)`;
     tryAutoCalibrate();
     renderEditorMapAndList();
-  } else if (editorState.tool === 'control') {
+  } else if (editorState.tool === 'control' || editorState.tool === 'start' || editorState.tool === 'finish') {
     if (!isValidBounds(editorState.bounds)) {
       showToast('Nejdřív zkalibruj 2 body mapy (A a B).');
       return;
     }
     const { lat, lon } = fracToGps(fx, fy, editorState.bounds);
-    addEditorControl(lat, lon);
+    placeEditorPoint(lat, lon);
   }
 }
 
@@ -1929,6 +2087,25 @@ function renderEditorMapAndList() {
     layer.appendChild(b);
   }
   if (isValidBounds(editorState.bounds)) {
+    const addEdSpecialOffline = (pt, type, fallbackLabel) => {
+      if (!isValidPoint(pt)) return;
+      const { fx, fy } = gpsToFrac(Number(pt.lat), Number(pt.lon), editorState.bounds);
+      const m = document.createElement('button');
+      m.type = 'button';
+      m.className = `map-marker ${type}-marker`;
+      m.innerHTML = getPointMarkerHtml(type);
+      m.setAttribute('aria-label', fallbackLabel);
+      m.style.left = `${fx * 100}%`;
+      m.style.top = `${fy * 100}%`;
+      m.addEventListener('click', (e) => {
+        e.stopPropagation();
+        showToast(`${fallbackLabel}: ${pt.name || fallbackLabel}`);
+      });
+      layer.appendChild(m);
+    };
+    addEdSpecialOffline(editorState.start, 'start', 'Start');
+    addEdSpecialOffline(editorState.finish, 'finish', 'Cíl');
+
     editorState.controls.forEach((ctrl, idx) => {
       const { fx, fy } = gpsToFrac(ctrl.lat, ctrl.lon, editorState.bounds);
       const m = document.createElement('button');
@@ -1948,6 +2125,32 @@ function renderEditorMapAndList() {
   // 2. Leaflet markery (draggable)
   if (edLeaflet && edLeafletMarkers && window.L) {
     edLeafletMarkers.clearLayers();
+
+    const addEdSpecialLeaflet = (key, fallbackLabel) => {
+      const pt = editorState[key];
+      if (!isValidPoint(pt)) return;
+      const icon = L.divIcon({
+        className: '',
+        html: `<div class="map-marker ${key}-marker leaflet-special-marker">${getPointMarkerHtml(key)}</div>`,
+        iconSize: [32, 32],
+        iconAnchor: [16, 16]
+      });
+      const marker = L.marker([Number(pt.lat), Number(pt.lon)], { icon, draggable: true, zIndexOffset: 200 });
+      marker.on('dragend', () => {
+        const ll = marker.getLatLng();
+        editorState[key].lat = round6(ll.lat);
+        editorState[key].lon = round6(ll.lng);
+        renderEditorMapAndList();
+      });
+      marker.on('click', (e) => {
+        L.DomEvent.stopPropagation(e);
+        showToast(`${fallbackLabel}: ${pt.name || fallbackLabel} (přetažením posuneš)`);
+      });
+      marker.addTo(edLeafletMarkers);
+    };
+    addEdSpecialLeaflet('start', 'Start');
+    addEdSpecialLeaflet('finish', 'Cíl');
+
     editorState.controls.forEach((ctrl, idx) => {
       const icon = L.divIcon({
         className: '',
@@ -1970,10 +2173,44 @@ function renderEditorMapAndList() {
     });
   }
 
-  // 3. Seznam kontrol v panelu
+  // 3. Seznam Startu, kontrol a Cíle v panelu
   $('ed-controls-count').textContent = String(editorState.controls.length);
   const list = $('ed-controls-list');
   list.innerHTML = '';
+
+  const appendEdSpecialCard = (key, fallbackLabel, badgeText) => {
+    const pt = editorState[key];
+    if (!isValidPoint(pt)) return;
+    const card = document.createElement('div');
+    card.className = `ed-ctrl-card is-${key}`;
+    card.innerHTML = `
+      <div class="ed-ctrl-top">
+        <button type="button" class="btn-link-inline" data-focus-sp="${key}">${badgeText}</button>
+        <button type="button" class="btn btn-outline btn-sm" data-del-sp="${key}">Smazat</button>
+      </div>
+      <input type="text" placeholder="Název (${escapeHtml(fallbackLabel)})" value="${escapeHtml(pt.name || fallbackLabel)}" data-name-sp="${key}">
+      <input type="text" placeholder="Nápověda / popis (volitelná)" value="${escapeHtml(pt.hint || '')}" data-hint-sp="${key}">
+      <span class="muted tiny mono">${Number(pt.lat).toFixed(6)}, ${Number(pt.lon).toFixed(6)}</span>
+    `;
+    card.querySelector('[data-focus-sp]').addEventListener('click', () => {
+      if (editorState.mapSource === 'online-mapy' && edLeaflet) {
+        edLeaflet.setView([Number(pt.lat), Number(pt.lon)], Math.max(edLeaflet.getZoom(), 16));
+      } else if (isValidBounds(editorState.bounds)) {
+        const { fx, fy } = gpsToFrac(Number(pt.lat), Number(pt.lon), editorState.bounds);
+        editorMap.centerOnFrac(fx, fy);
+      }
+    });
+    card.querySelector('[data-del-sp]').addEventListener('click', () => {
+      editorState[key] = null;
+      renderEditorMapAndList();
+    });
+    card.querySelector('[data-name-sp]').addEventListener('input', (e) => { editorState[key].name = e.target.value; });
+    card.querySelector('[data-hint-sp]').addEventListener('input', (e) => { editorState[key].hint = e.target.value; });
+    list.appendChild(card);
+  };
+
+  appendEdSpecialCard('start', 'Start', '△ Start');
+
   editorState.controls.forEach((ctrl, idx) => {
     const card = document.createElement('div');
     card.className = 'ed-ctrl-card';
@@ -2002,6 +2239,8 @@ function renderEditorMapAndList() {
     card.querySelector('[data-hint]').addEventListener('input', (e) => { ctrl.hint = e.target.value; });
     list.appendChild(card);
   });
+
+  appendEdSpecialCard('finish', 'Cíl', '◎ Cíl');
 }
 
 function buildRacePayload() {
@@ -2034,6 +2273,14 @@ function buildRacePayload() {
       }
     : {};
 
+  const startFinishMeta = {};
+  if (isValidPoint(editorState.start)) {
+    startFinishMeta.start = normalizePoint(editorState.start, 'Start');
+  }
+  if (isValidPoint(editorState.finish)) {
+    startFinishMeta.finish = normalizePoint(editorState.finish, 'Cíl');
+  }
+
   if (editorState.mapSource === 'online-mapy') {
     if (!editorState.mapyApiKey) {
       showToast('Vlož svůj API klíč z developer.mapy.com.');
@@ -2049,6 +2296,7 @@ function buildRacePayload() {
       showPlayerGps: editorState.showPlayerGps,
       defaultRadiusMeters: editorState.defaultRadiusMeters,
       ...uploadMeta,
+      ...startFinishMeta,
       controls: editorState.controls,
       updatedAt: new Date().toISOString()
     };
@@ -2076,6 +2324,7 @@ function buildRacePayload() {
     mapFile: editorState.mapFile,
     bounds: editorState.bounds,
     ...uploadMeta,
+    ...startFinishMeta,
     controls: editorState.controls,
     updatedAt: new Date().toISOString()
   };
@@ -2367,6 +2616,15 @@ function bindEvents() {
   $('btn-mode-cal-a').addEventListener('click', () => setEditorTool('calA'));
   $('btn-mode-cal-b').addEventListener('click', () => setEditorTool('calB'));
   $('btn-mode-control').addEventListener('click', () => setEditorTool('control'));
+  $('btn-place-start').addEventListener('click', () => {
+    setEditorTool('start');
+    showToast('Klikni do mapy pro umístění Startu.');
+  });
+  $('btn-place-control').addEventListener('click', () => setEditorTool('control'));
+  $('btn-place-finish').addEventListener('click', () => {
+    setEditorTool('finish');
+    showToast('Klikni do mapy pro umístění Cíle.');
+  });
   $('cal-a-gps').addEventListener('input', () => tryAutoCalibrate(false));
   $('cal-b-gps').addEventListener('input', () => tryAutoCalibrate(false));
   $('btn-calc-cal').addEventListener('click', () => tryAutoCalibrate(true));
