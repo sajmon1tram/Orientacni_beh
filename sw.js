@@ -1,4 +1,4 @@
-const CACHE_NAME = 'orientak-v4';
+const CACHE_NAME = 'orientak-v5';
 const CORE_FILES = [
   './',
   './index.html',
