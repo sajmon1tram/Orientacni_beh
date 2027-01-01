@@ -550,7 +550,7 @@ async function flushUploadQueue(manual = false) {
           runId: activeRun.id,
           startedAt: activeRun.startedAt,
           controlCode: entry.controlCode,
-          controlName: entry.controlName,
+          controlName: cleanControlName(entry.controlName, null, entry.controlCode, entry.controlId),
           capturedAt: entry.capturedAt,
           elapsedSec,
           lat: entry.lat,
@@ -1377,6 +1377,39 @@ function getUncheckedSkippedControls() {
     .filter(({ ctrl }) => skippedIds.has(ctrl.id) && !doneIds.has(ctrl.id));
 }
 
+function cleanControlName(name, num, code, id) {
+  const n = String(name || '').trim();
+  if (!n) return '';
+  if (/^kontrola\s+\d+$/i.test(n)) return '';
+  const nLow = n.toLowerCase();
+  const checks = [num, id].filter((v) => v != null && String(v).trim() !== '');
+  for (const v of checks) {
+    const vs = String(v).trim().toLowerCase();
+    if (nLow === vs || nLow === `k${vs}`) return '';
+  }
+  if (code && nLow === String(code).trim().toLowerCase()) return '';
+  return n;
+}
+
+function formatControlLabel(ctrl, idx) {
+  const num = String(idx + 1);
+  const code = String(ctrl?.code || '').trim();
+  const name = cleanControlName(ctrl?.name, num, code, ctrl?.id);
+  return name ? `${num}. ${name}` : num;
+}
+
+function formatCheckinLabel(c) {
+  const code = String(c?.controlCode || '').trim();
+  const name = cleanControlName(c?.controlName, null, code, c?.controlId);
+  return name ? `${code} ${name}`.trim() : code;
+}
+
+function formatCodeNameHtml(code, rawName, num, id) {
+  const c = String(code || '').trim();
+  const n = cleanControlName(rawName, num, c, id);
+  return `<strong>${escapeHtml(c)}</strong>${n ? ' ' + escapeHtml(n) : ''}`;
+}
+
 async function skipControl(ctrlId) {
   if (!activeRun) return;
   const skipPolicy = getSkipPolicy(activeRun.race);
@@ -1392,13 +1425,13 @@ async function skipControl(ctrlId) {
 
   if (!Array.isArray(activeRun.skippedIds)) activeRun.skippedIds = [];
   const hist = ensureSkipHistory();
-  const ctrlLabel = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
+  const ctrlLabel = formatControlLabel(ctrl, idx);
 
   const futureNext = activeRun.race.controls.find(
     (c) => c.id !== ctrlId && !doneIds.has(c.id) && !activeRun.skippedIds.includes(c.id)
   );
   const nextIdx = futureNext ? activeRun.race.controls.indexOf(futureNext) : -1;
-  const nextLabel = futureNext ? `${nextIdx + 1}. ${futureNext.name || futureNext.code || 'Kontrola'}` : null;
+  const nextLabel = futureNext ? formatControlLabel(futureNext, nextIdx) : null;
 
   const warningNote = skipPolicy === 'locked'
     ? 'POZOR: Přeskočení je NEVRATNÉ — tuto kontrolu už nepůjde později vyfotit ani vrátit!'
@@ -1520,7 +1553,7 @@ function renderRaceMarkers() {
       L.marker([ctrl.lat, ctrl.lon], { icon })
         .on('click', () => {
           raceLeaflet.setView([ctrl.lat, ctrl.lon], Math.max(raceLeaflet.getZoom(), 16));
-          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
+          showToast(`${formatControlLabel(ctrl, idx)}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
         })
         .addTo(raceLeafletMarkers);
     });
@@ -1592,7 +1625,7 @@ function renderRaceMarkers() {
     el.addEventListener('click', (e) => {
       e.stopPropagation();
       raceMap.centerOnFrac(fx, fy);
-      showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
+      showToast(`${formatControlLabel(ctrl, idx)}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
     });
     layer.appendChild(el);
   });
@@ -1677,7 +1710,7 @@ function renderRaceControls() {
 
     const info = document.createElement('div');
     info.className = 'control-info';
-    const label = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
+    const label = formatControlLabel(ctrl, idx);
     const upTag = getUploadTagInfo(check);
     const hintText = check
       ? (check.status === 'ok'
@@ -1796,7 +1829,7 @@ async function handlePhotoCaptured(file) {
     const entry = {
       controlId: ctrl.id,
       controlCode: ctrl.code || `K${ctrl.id}`,
-      controlName: ctrl.name || '',
+      controlName: cleanControlName(ctrl.name, null, ctrl.code || `K${ctrl.id}`, ctrl.id),
       capturedAt: new Date().toISOString(),
       lat: gps.error ? null : round6(gps.lat),
       lon: gps.error ? null : round6(gps.lon),
@@ -1952,7 +1985,7 @@ function renderFinishTableAndGallery() {
     const gpsText = c.distanceM !== null ? `${c.distanceM} m (±${c.accuracyM} m)` : 'Bez GPS';
     const upTag = getUploadTagInfo(c);
     tr.innerHTML = `
-      <td><strong>${escapeHtml(c.controlCode)}</strong> ${escapeHtml(c.controlName)}${upTag ? `<div class="tiny ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}</td>
+      <td>${formatCodeNameHtml(c.controlCode, c.controlName, null, c.controlId)}${upTag ? `<div class="tiny ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}</td>
       <td class="mono">${formatDuration((ms - startMs) / 1000)}</td>
       <td class="mono">${formatDuration((ms - prevMs) / 1000)}</td>
       <td>${escapeHtml(gpsText)}</td>
@@ -1965,7 +1998,7 @@ function renderFinishTableAndGallery() {
   getUncheckedSkippedControls().forEach(({ ctrl, idx }) => {
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td><strong>${escapeHtml(ctrl.code || 'K' + (idx + 1))}</strong> ${escapeHtml(ctrl.name || '')}</td>
+      <td>${formatCodeNameHtml(ctrl.code || 'K' + (idx + 1), ctrl.name, idx + 1, ctrl.id)}</td>
       <td class="mono">—</td>
       <td class="mono">—</td>
       <td>—</td>
@@ -2011,7 +2044,7 @@ function buildTextSummary() {
   checkins.forEach((c) => {
     const ms = new Date(c.capturedAt).getTime();
     const mark = c.status === 'ok' ? 'OK' : `⚠️ ${c.reason}`;
-    lines.push(`${c.controlCode} ${c.controlName}: ${formatDuration((ms - startMs) / 1000)} (+${formatDuration((ms - prevMs) / 1000)}) — ${mark}`);
+    lines.push(`${formatCheckinLabel(c)}: ${formatDuration((ms - startMs) / 1000)} (+${formatDuration((ms - prevMs) / 1000)}) — ${mark}`);
     prevMs = ms;
   });
   const skippedCtrls = getUncheckedSkippedControls();
@@ -2031,7 +2064,7 @@ function buildHtmlReport() {
     prevMs = ms;
     const coords = c.lat !== null ? `${c.lat.toFixed(6)}, ${c.lon.toFixed(6)}` : 'Bez GPS';
     return `<tr>
-      <td><strong>${escapeHtml(c.controlCode)}</strong> ${escapeHtml(c.controlName)}</td>
+      <td>${formatCodeNameHtml(c.controlCode, c.controlName, null, c.controlId)}</td>
       <td>${formatDuration((ms - startMs) / 1000)}</td>
       <td>+${split}</td>
       <td>${c.distanceM !== null ? `${c.distanceM} m (±${c.accuracyM} m)` : '—'}<br><small>${escapeHtml(coords)}</small></td>
@@ -2040,7 +2073,7 @@ function buildHtmlReport() {
   }).join('');
 
   const skippedRows = getUncheckedSkippedControls().map(({ ctrl, idx }) => `<tr>
-      <td><strong>${escapeHtml(ctrl.code || 'K' + (idx + 1))}</strong> ${escapeHtml(ctrl.name || '')}</td>
+      <td>${formatCodeNameHtml(ctrl.code || 'K' + (idx + 1), ctrl.name, idx + 1, ctrl.id)}</td>
       <td>—</td>
       <td>—</td>
       <td>—</td>
@@ -2050,7 +2083,7 @@ function buildHtmlReport() {
   const cards = checkins.map((c) => `
     <div style="border:1px solid #cbd5e1;border-radius:10px;overflow:hidden;background:#fff">
       <img src="${c.photoDataUrl}" style="width:100%;display:block;max-height:360px;object-fit:cover" alt="${escapeHtml(c.controlCode)}">
-      <div style="padding:10px"><strong>${escapeHtml(c.controlCode)} ${escapeHtml(c.controlName)}</strong> — ${escapeHtml(c.status === 'ok' ? 'OK' : '⚠️ ' + c.reason)}</div>
+      <div style="padding:10px"><strong>${escapeHtml(formatCheckinLabel(c))}</strong> — ${escapeHtml(c.status === 'ok' ? 'OK' : '⚠️ ' + c.reason)}</div>
     </div>`).join('');
 
   return `<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -2210,7 +2243,7 @@ function addEditorControl(lat, lon) {
   editorState.controls.push({
     id: nextId,
     code: `K${nextId}`,
-    name: `Kontrola ${nextId}`,
+    name: '',
     hint: '',
     lat: round6(lat),
     lon: round6(lon)
@@ -2394,7 +2427,7 @@ function renderEditorMapAndList() {
       m.style.top = `${fy * 100}%`;
       m.addEventListener('click', (e) => {
         e.stopPropagation();
-        showToast(`${ctrl.code}: ${ctrl.name}`);
+        showToast(formatControlLabel(ctrl, idx));
       });
       layer.appendChild(m);
     });
@@ -2445,7 +2478,7 @@ function renderEditorMapAndList() {
       });
       marker.on('click', (e) => {
         L.DomEvent.stopPropagation(e);
-        showToast(`${ctrl.code}: ${ctrl.name} (přetažením posuneš)`);
+        showToast(`${formatControlLabel(ctrl, idx)} (přetažením posuneš)`);
       });
       marker.addTo(edLeafletMarkers);
     });
@@ -2497,7 +2530,7 @@ function renderEditorMapAndList() {
         <button type="button" class="btn-link-inline" data-focus="${ctrl.id}">#${idx + 1} (${escapeHtml(ctrl.code)})</button>
         <button type="button" class="btn btn-outline btn-sm" data-del="${ctrl.id}">Smazat</button>
       </div>
-      <input type="text" placeholder="Název místa" value="${escapeHtml(ctrl.name)}" data-name="${ctrl.id}">
+      <input type="text" placeholder="Název místa (volitelné)" value="${escapeHtml(ctrl.name)}" data-name="${ctrl.id}">
       <input type="text" placeholder="Nápověda (volitelná)" value="${escapeHtml(ctrl.hint)}" data-hint="${ctrl.id}">
       <span class="muted tiny mono">${ctrl.lat.toFixed(6)}, ${ctrl.lon.toFixed(6)}</span>
     `;
@@ -2560,6 +2593,11 @@ function buildRacePayload() {
     startFinishMeta.finish = normalizePoint(editorState.finish, 'Cíl');
   }
 
+  const cleanedControls = editorState.controls.map((c, idx) => ({
+    ...c,
+    name: cleanControlName(c.name, idx + 1, c.code, c.id)
+  }));
+
   if (editorState.mapSource === 'online-mapy') {
     if (!editorState.mapyApiKey) {
       showToast('Vlož svůj API klíč z developer.mapy.com.');
@@ -2577,7 +2615,7 @@ function buildRacePayload() {
       defaultRadiusMeters: editorState.defaultRadiusMeters,
       ...uploadMeta,
       ...startFinishMeta,
-      controls: editorState.controls,
+      controls: cleanedControls,
       updatedAt: new Date().toISOString()
     };
   }
@@ -2606,7 +2644,7 @@ function buildRacePayload() {
     bounds: editorState.bounds,
     ...uploadMeta,
     ...startFinishMeta,
-    controls: editorState.controls,
+    controls: cleanedControls,
     updatedAt: new Date().toISOString()
   };
 }
