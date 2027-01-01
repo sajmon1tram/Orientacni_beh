@@ -1132,7 +1132,8 @@ async function startNewRun() {
     finishedAt: null,
     finishUploadStatus: uploadUrl ? 'pending' : 'local-only',
     finishUploadError: '',
-    checkins: []
+    checkins: [],
+    skippedIds: []
   };
   await DB.set('activeRun', activeRun);
   openRaceView();
@@ -1292,16 +1293,84 @@ function updateTimer() {
   $('race-timer').textContent = formatDuration(elapsed);
 }
 
+function getSkippedSet() {
+  return new Set(Array.isArray(activeRun?.skippedIds) ? activeRun.skippedIds : []);
+}
+
 function getNextOrderedControlId() {
   const doneIds = new Set(activeRun.checkins.map((c) => c.controlId));
-  const next = activeRun.race.controls.find((c) => !doneIds.has(c.id));
+  const skippedIds = getSkippedSet();
+  const next = activeRun.race.controls.find((c) => !doneIds.has(c.id) && !skippedIds.has(c.id));
   return next ? next.id : null;
+}
+
+function getUncheckedSkippedControls() {
+  if (!activeRun?.race?.controls) return [];
+  const doneIds = new Set(activeRun.checkins.map((c) => c.controlId));
+  const skippedIds = getSkippedSet();
+  return activeRun.race.controls
+    .map((ctrl, idx) => ({ ctrl, idx }))
+    .filter(({ ctrl }) => skippedIds.has(ctrl.id) && !doneIds.has(ctrl.id));
+}
+
+async function skipControl(ctrlId) {
+  if (!activeRun) return;
+  const idx = activeRun.race.controls.findIndex((c) => c.id === ctrlId);
+  if (idx < 0) return;
+  const ctrl = activeRun.race.controls[idx];
+  const doneIds = new Set(activeRun.checkins.map((c) => c.controlId));
+  if (doneIds.has(ctrlId)) return;
+
+  if (!Array.isArray(activeRun.skippedIds)) activeRun.skippedIds = [];
+  const ctrlLabel = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
+
+  const futureNext = activeRun.race.controls.find(
+    (c) => c.id !== ctrlId && !doneIds.has(c.id) && !activeRun.skippedIds.includes(c.id)
+  );
+  const nextIdx = futureNext ? activeRun.race.controls.indexOf(futureNext) : -1;
+  const nextLabel = futureNext ? `${nextIdx + 1}. ${futureNext.name || futureNext.code || 'Kontrola'}` : null;
+
+  const msg = nextLabel
+    ? `Přeskočit kontrolu „${ctrlLabel}“ a přejít na další („${nextLabel}“)?\nPozději se k ní můžeš kdykoliv vrátit a vyfotit ji.`
+    : `Přeskočit poslední zbývající kontrolu „${ctrlLabel}“?\nPozději se k ní můžeš kdykoliv vrátit a vyfotit ji.`;
+  if (!confirm(msg)) return;
+
+  if (!activeRun.skippedIds.includes(ctrlId)) {
+    activeRun.skippedIds.push(ctrlId);
+  }
+  await DB.set('activeRun', activeRun);
+  renderRaceControls();
+  renderRaceMarkers();
+
+  if (futureNext) {
+    focusRacePoint(Number(futureNext.lat), Number(futureNext.lon));
+    const nextEl = $('controls-list').querySelector('.control-item.is-next');
+    if (nextEl) nextEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} přeskočena → další je ${futureNext.code || 'K' + (nextIdx + 1)}.`, 4000);
+  } else {
+    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} přeskočena — další kontroly nezbývají, můžeš do cíle.`, 4000);
+  }
+}
+
+async function unskipControl(ctrlId) {
+  if (!activeRun || !Array.isArray(activeRun.skippedIds)) return;
+  const idx = activeRun.race.controls.findIndex((c) => c.id === ctrlId);
+  const ctrl = idx >= 0 ? activeRun.race.controls[idx] : null;
+  activeRun.skippedIds = activeRun.skippedIds.filter((id) => id !== ctrlId);
+  await DB.set('activeRun', activeRun);
+  renderRaceControls();
+  renderRaceMarkers();
+  if (ctrl) {
+    focusRacePoint(Number(ctrl.lat), Number(ctrl.lon));
+    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} vrácena do pořadí.`);
+  }
 }
 
 function renderRaceMarkers() {
   if (!activeRun) return;
   const { bounds, controls, mode, showPlayerGps } = activeRun.race;
   const doneMap = new Map(activeRun.checkins.map((c) => [c.controlId, c]));
+  const skippedIds = getSkippedSet();
   const nextId = mode === 'ordered' ? getNextOrderedControlId() : null;
 
   if (isRaceOnline(activeRun.race)) {
@@ -1332,8 +1401,10 @@ function renderRaceMarkers() {
 
     controls.forEach((ctrl, idx) => {
       const check = doneMap.get(ctrl.id);
+      const isSkipped = !check && skippedIds.has(ctrl.id);
       const cls = ['map-marker', 'leaflet-ctrl-marker'];
       if (check) cls.push(check.status === 'ok' ? 'done-ok' : 'done-flag');
+      else if (isSkipped) cls.push('skipped');
       else if (ctrl.id === nextId) cls.push('next');
 
       const icon = L.divIcon({
@@ -1346,7 +1417,7 @@ function renderRaceMarkers() {
       L.marker([ctrl.lat, ctrl.lon], { icon })
         .on('click', () => {
           raceLeaflet.setView([ctrl.lat, ctrl.lon], Math.max(raceLeaflet.getZoom(), 16));
-          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}`);
+          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${isSkipped ? ' (přeskočeno)' : ''}`);
         })
         .addTo(raceLeafletMarkers);
     });
@@ -1400,15 +1471,18 @@ function renderRaceMarkers() {
     el.style.left = `${fx * 100}%`;
     el.style.top = `${fy * 100}%`;
     const check = doneMap.get(ctrl.id);
+    const isSkipped = !check && skippedIds.has(ctrl.id);
     if (check) {
       el.classList.add(check.status === 'ok' ? 'done-ok' : 'done-flag');
+    } else if (isSkipped) {
+      el.classList.add('skipped');
     } else if (ctrl.id === nextId) {
       el.classList.add('next');
     }
     el.addEventListener('click', (e) => {
       e.stopPropagation();
       raceMap.centerOnFrac(fx, fy);
-      showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}`);
+      showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${isSkipped ? ' (přeskočeno)' : ''}`);
     });
     layer.appendChild(el);
   });
@@ -1437,6 +1511,7 @@ function renderRaceControls() {
   if (!activeRun) return;
   const { controls, mode } = activeRun.race;
   const doneMap = new Map(activeRun.checkins.map((c) => [c.controlId, c]));
+  const skippedIds = getSkippedSet();
   const nextId = mode === 'ordered' ? getNextOrderedControlId() : null;
 
   $('race-progress').textContent = `${doneMap.size}/${controls.length}`;
@@ -1477,12 +1552,14 @@ function renderRaceControls() {
 
   controls.forEach((ctrl, idx) => {
     const check = doneMap.get(ctrl.id);
-    const isNext = mode === 'ordered' && ctrl.id === nextId;
-    const locked = mode === 'ordered' && !check && !isNext;
+    const isSkipped = !check && skippedIds.has(ctrl.id);
+    const isNext = mode === 'ordered' && !check && !isSkipped && ctrl.id === nextId;
+    const locked = mode === 'ordered' && !check && !isSkipped && !isNext;
 
     const item = document.createElement('div');
     item.className = 'control-item';
     if (check) item.classList.add(check.status === 'ok' ? 'is-ok' : 'is-flag');
+    else if (isSkipped) item.classList.add('is-skipped');
     else if (isNext) item.classList.add('is-next');
 
     const info = document.createElement('div');
@@ -1496,22 +1573,44 @@ function renderRaceControls() {
           ? (check.status === 'ok'
               ? `OK (${check.distanceM ?? '?'} m, ±${check.accuracyM ?? '?'} m)`
               : `⚠️ ${check.reason}`)
-          : (ctrl.hint || 'Vyfoť fyzickou značku u kontroly')
+          : isSkipped
+            ? `Přeskočeno${ctrl.hint ? ' • ' + ctrl.hint : ' — můžeš se k ní vrátit'}`
+            : (ctrl.hint || 'Vyfoť fyzickou značku u kontroly')
       )}</div>
       ${upTag ? `<div class="upload-tag ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}
     `;
 
+    const actions = document.createElement('div');
+    actions.className = 'control-actions';
+
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = `btn btn-sm ${check ? 'btn-outline' : 'btn-primary'}`;
+    btn.className = `btn btn-sm ${(check || isSkipped) ? 'btn-outline' : 'btn-primary'}`;
     btn.textContent = check ? 'Přefotit' : (locked ? 'Po pořadí' : 'Vyfotit');
     btn.disabled = locked;
     btn.addEventListener('click', () => {
       pendingControlId = ctrl.id;
       $('camera-input').click();
     });
+    actions.appendChild(btn);
 
-    item.append(info, btn);
+    if (isNext) {
+      const skipBtn = document.createElement('button');
+      skipBtn.type = 'button';
+      skipBtn.className = 'btn btn-xs btn-outline';
+      skipBtn.textContent = 'Přeskočit';
+      skipBtn.addEventListener('click', () => skipControl(ctrl.id));
+      actions.appendChild(skipBtn);
+    } else if (isSkipped) {
+      const unskipBtn = document.createElement('button');
+      unskipBtn.type = 'button';
+      unskipBtn.className = 'btn btn-xs btn-outline';
+      unskipBtn.textContent = 'Vrátit';
+      unskipBtn.addEventListener('click', () => unskipControl(ctrl.id));
+      actions.appendChild(unskipBtn);
+    }
+
+    item.append(info, actions);
     list.appendChild(item);
   });
 
@@ -1578,6 +1677,9 @@ async function handlePhotoCaptured(file) {
     const existingIdx = activeRun.checkins.findIndex((c) => c.controlId === ctrl.id);
     if (existingIdx >= 0) activeRun.checkins[existingIdx] = entry;
     else activeRun.checkins.push(entry);
+    if (Array.isArray(activeRun.skippedIds) && activeRun.skippedIds.includes(ctrl.id)) {
+      activeRun.skippedIds = activeRun.skippedIds.filter((id) => id !== ctrl.id);
+    }
 
     await DB.set('activeRun', activeRun);
     renderRaceControls();
@@ -1603,8 +1705,10 @@ async function finishRun() {
   if (!activeRun) return;
   const total = activeRun.race.controls.length;
   const found = activeRun.checkins.length;
+  const skippedCount = getUncheckedSkippedControls().length;
   if (found < total) {
-    const ok = confirm(`Máš ${found} z ${total} kontrol. Opravdu chceš závod ukončit?`);
+    const skippedNote = skippedCount > 0 ? ` (z toho ${skippedCount} přeskočených)` : '';
+    const ok = confirm(`Máš ${found} z ${total} kontrol${skippedNote}. Opravdu chceš závod ukončit?`);
     if (!ok) return;
   }
   activeRun.finishedAt = new Date().toISOString();
@@ -1718,6 +1822,18 @@ function renderFinishTableAndGallery() {
     prevMs = ms;
   });
 
+  getUncheckedSkippedControls().forEach(({ ctrl, idx }) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${escapeHtml(ctrl.code || 'K' + (idx + 1))}</strong> ${escapeHtml(ctrl.name || '')}</td>
+      <td class="mono">—</td>
+      <td class="mono">—</td>
+      <td>—</td>
+      <td><span class="badge badge-muted">Přeskočeno</span></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
   const gallery = $('finish-gallery');
   gallery.innerHTML = '';
   checkins.forEach((c) => {
@@ -1758,6 +1874,10 @@ function buildTextSummary() {
     lines.push(`${c.controlCode} ${c.controlName}: ${formatDuration((ms - startMs) / 1000)} (+${formatDuration((ms - prevMs) / 1000)}) — ${mark}`);
     prevMs = ms;
   });
+  const skippedCtrls = getUncheckedSkippedControls();
+  if (skippedCtrls.length > 0) {
+    lines.push(`Přeskočené: ${skippedCtrls.map(({ ctrl, idx }) => ctrl.code || `K${idx + 1}`).join(', ')}`);
+  }
   return lines.join('\n');
 }
 
@@ -1779,6 +1899,14 @@ function buildHtmlReport() {
     </tr>`;
   }).join('');
 
+  const skippedRows = getUncheckedSkippedControls().map(({ ctrl, idx }) => `<tr>
+      <td><strong>${escapeHtml(ctrl.code || 'K' + (idx + 1))}</strong> ${escapeHtml(ctrl.name || '')}</td>
+      <td>—</td>
+      <td>—</td>
+      <td>—</td>
+      <td style="color:#64748b;font-weight:700">PŘESKOČENO</td>
+    </tr>`).join('');
+
   const cards = checkins.map((c) => `
     <div style="border:1px solid #cbd5e1;border-radius:10px;overflow:hidden;background:#fff">
       <img src="${c.photoDataUrl}" style="width:100%;display:block;max-height:360px;object-fit:cover" alt="${escapeHtml(c.controlCode)}">
@@ -1793,7 +1921,7 @@ table{width:100%;border-collapse:collapse;background:#fff;margin:16px 0}th,td{bo
 <h1>${escapeHtml(activeRun.race.title)}</h1>
 <p><strong>Běžec:</strong> ${escapeHtml(activeRun.nickname)} | <strong>Celkový čas:</strong> ${formatDuration(getRunDurationSec())} | <strong>Kontroly:</strong> ${checkins.length}/${activeRun.race.controls.length}</p>
 <p><small>Dokončeno: ${escapeHtml(new Date(activeRun.finishedAt).toLocaleString('cs-CZ'))}</small></p>
-<table><thead><tr><th>Kontrola</th><th>Čas</th><th>Mezičas</th><th>GPS</th><th>Stav</th></tr></thead><tbody>${rows}</tbody></table>
+<table><thead><tr><th>Kontrola</th><th>Čas</th><th>Mezičas</th><th>GPS</th><th>Stav</th></tr></thead><tbody>${rows}${skippedRows}</tbody></table>
 <h2>Fotky z kontrol</h2><div class="grid">${cards}</div></body></html>`;
 }
 
