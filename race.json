@@ -1,12 +1,13 @@
 {
-  "code": "TRAT-1",
+  "code": "TRAT-TEST",
   "title": "TEST 2",
   "mode": "ordered",
+  "skipPolicy": "locked",
   "mapSource": "online-mapy",
   "mapyApiKey": "qcnAg0iXNrayZmDrTrkdYKPBydMUKvNzIvGBuoYZlHE",
   "mapyLayer": "outdoor",
   "showPlayerGps": false,
-  "defaultRadiusMeters": 30,
+  "defaultRadiusMeters": 20,
   "uploadUrl": "https://script.google.com/macros/s/AKfycbwzW5wZFCOmLhCD8ALH7pVcwCSUR2AVxJC3fVzJJ-OuWObd63yIxYOeH-zL5Fyd5RQerA/exec",
   "uploadPinRequired": true,
   "start": {
@@ -27,105 +28,65 @@
       "code": "K1",
       "name": "Kontrola 1",
       "hint": "",
-      "lat": 49.543114,
-      "lon": 15.365404
+      "lat": 49.543034,
+      "lon": 15.365161
     },
     {
       "id": 2,
       "code": "K2",
       "name": "Kontrola 2",
       "hint": "",
-      "lat": 49.545382,
-      "lon": 15.366712
+      "lat": 49.544218,
+      "lon": 15.365432
     },
     {
       "id": 3,
       "code": "K3",
       "name": "Kontrola 3",
       "hint": "",
-      "lat": 49.545285,
-      "lon": 15.371731
+      "lat": 49.544928,
+      "lon": 15.365958
     },
     {
       "id": 4,
       "code": "K4",
       "name": "Kontrola 4",
       "hint": "",
-      "lat": 49.545456,
-      "lon": 15.376655
+      "lat": 49.545637,
+      "lon": 15.367631
     },
     {
       "id": 5,
       "code": "K5",
       "name": "Kontrola 5",
       "hint": "",
-      "lat": 49.547441,
-      "lon": 15.382047
+      "lat": 49.545504,
+      "lon": 15.369143
     },
     {
       "id": 6,
       "code": "K6",
       "name": "Kontrola 6",
       "hint": "",
-      "lat": 49.544867,
-      "lon": 15.384385
+      "lat": 49.544509,
+      "lon": 15.36865
     },
     {
       "id": 7,
       "code": "K7",
       "name": "Kontrola 7",
       "hint": "",
-      "lat": 49.542001,
-      "lon": 15.387774
+      "lat": 49.543813,
+      "lon": 15.367856
     },
     {
       "id": 8,
       "code": "K8",
       "name": "Kontrola 8",
       "hint": "",
-      "lat": 49.540485,
-      "lon": 15.381618
-    },
-    {
-      "id": 9,
-      "code": "K9",
-      "name": "Kontrola 9",
-      "hint": "",
-      "lat": 49.540763,
-      "lon": 15.375849
-    },
-    {
-      "id": 10,
-      "code": "K10",
-      "name": "Kontrola 10",
-      "hint": "",
-      "lat": 49.541403,
-      "lon": 15.373361
-    },
-    {
-      "id": 11,
-      "code": "K11",
-      "name": "Kontrola 11",
-      "hint": "",
-      "lat": 49.540195,
-      "lon": 15.370474
-    },
-    {
-      "id": 12,
-      "code": "K12",
-      "name": "Kontrola 12",
-      "hint": "",
-      "lat": 49.540235,
-      "lon": 15.366712
-    },
-    {
-      "id": 13,
-      "code": "K13",
-      "name": "Kontrola 13",
-      "hint": "",
-      "lat": 49.541551,
-      "lon": 15.366279
+      "lat": 49.543223,
+      "lon": 15.367315
     }
   ],
-  "updatedAt": "2027-01-01T12:39:32.714Z"
+  "updatedAt": "2027-01-01T13:28:47.868Z"
 }
