@@ -49,9 +49,30 @@ const DB = {
 };
 
 // =========================================================
-// 2. Pomocné funkce (Web Mercator, GPS, komprese, formát)
+// 2. Pomocné funkce (Mapy.com dlaždice, Mercator, GPS, komprese)
 // =========================================================
 const $ = (id) => document.getElementById(id);
+const API_KEY_STORAGE = 'orientak_mapy_api_key';
+const MAPY_ATTRIBUTION = '<a href="https://api.mapy.com/copyright" target="_blank" rel="noopener">&copy; Seznam.cz a.s. a další</a> | Mapy.com';
+const VALID_MAPY_LAYERS = new Set(['outdoor', 'basic', 'aerial', 'winter']);
+
+function buildMapyTileLayer(layerName, apiKey, onTileError) {
+  const safeLayer = VALID_MAPY_LAYERS.has(layerName) ? layerName : 'outdoor';
+  const url = `https://api.mapy.com/v1/maptiles/${safeLayer}/256/{z}/{x}/{y}?apikey=${encodeURIComponent(apiKey)}`;
+  const layer = L.tileLayer(url, {
+    minZoom: 0,
+    maxZoom: 19,
+    maxNativeZoom: 19,
+    attribution: MAPY_ATTRIBUTION
+  });
+  let errorShown = false;
+  layer.on('tileerror', () => {
+    if (errorShown) return;
+    errorShown = true;
+    if (onTileError) onTileError();
+  });
+  return layer;
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -106,7 +127,6 @@ function parseCoords(raw) {
   if (!raw) return null;
   const text = raw.trim();
 
-  // Formát DMS: 49°32'14.0"N, 15°21'33.1"E
   const dmsRe = /(\d+)\s*°\s*(\d+)\s*['′]\s*(\d+(?:[.,]\d+)?)\s*["″]?\s*([NS])[\s,;]+(\d+)\s*°\s*(\d+)\s*['′]\s*(\d+(?:[.,]\d+)?)\s*["″]?\s*([EW])/i;
   let m = text.match(dmsRe);
   if (m) {
@@ -117,7 +137,6 @@ function parseCoords(raw) {
     return isValidLatLon(lat, lon) ? [lat, lon] : null;
   }
 
-  // Formát z Mapy.com: 49.5372156N, 15.3592044E
   const hemiRe = /(-?\d+(?:[.,]\d+)?)\s*([NS])[\s,;]+(-?\d+(?:[.,]\d+)?)\s*([EW])/i;
   m = text.match(hemiRe);
   if (m) {
@@ -128,7 +147,6 @@ function parseCoords(raw) {
     return isValidLatLon(lat, lon) ? [lat, lon] : null;
   }
 
-  // Desetinný formát: 49.537215, 15.359204 nebo 49,5372; 15,3592
   m = text.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
   if (m) {
     const lat = Number(m[1]);
@@ -155,6 +173,18 @@ function isValidBounds(bounds) {
   const [nwLat, nwLon] = bounds.nw;
   const [seLat, seLon] = bounds.se;
   return isValidLatLon(nwLat, nwLon) && isValidLatLon(seLat, seLon) && nwLat > seLat && seLon > nwLon;
+}
+
+function isRaceOnline(race) {
+  return race?.mapSource === 'online-mapy';
+}
+
+function isRaceReady(race, mapDataUrl) {
+  if (!race || !Array.isArray(race.controls) || race.controls.length === 0) return false;
+  if (isRaceOnline(race)) {
+    return Boolean(String(race.mapyApiKey || '').trim());
+  }
+  return Boolean(isValidBounds(race.bounds) && mapDataUrl);
 }
 
 function calibrateFromTwoPoints(pA, pB) {
@@ -290,7 +320,7 @@ function getFreshGps(timeoutMs = 15000) {
 }
 
 // =========================================================
-// 3. Interaktivní offline mapa (pan, kolečko, pinch-to-zoom)
+// 3. Offline prohlížeč obrázkové mapy (pan, kolečko, pinch)
 // =========================================================
 class MapViewer {
   constructor(stageEl, viewportEl, imgEl, markersLayerEl, onClick) {
@@ -447,7 +477,7 @@ class MapViewer {
 }
 
 // =========================================================
-// 4. Stav aplikace a přepínání pohledů
+// 4. Stav aplikace a Leaflet instance
 // =========================================================
 let currentRace = null;
 let currentMapDataUrl = null;
@@ -459,10 +489,25 @@ let lastGps = null;
 let wakeLock = null;
 let deferredInstallPrompt = null;
 
+let raceMap = null;
+let editorMap = null;
+
+let raceLeaflet = null;
+let raceLeafletTiles = null;
+let raceLeafletMarkers = null;
+
+let edLeaflet = null;
+let edLeafletTiles = null;
+let edLeafletMarkers = null;
+let edLeafletKeySig = '';
+
 const editorState = {
   title: 'Nový orientační běh',
   code: 'TRAT-1',
   mode: 'ordered',
+  mapSource: 'online-mapy',
+  mapyApiKey: '',
+  mapyLayer: 'outdoor',
   defaultRadiusMeters: 30,
   showPlayerGps: true,
   mapFile: 'mapa.jpg',
@@ -470,12 +515,9 @@ const editorState = {
   bounds: null,
   controls: [],
   tool: 'calA',
-  calA: null, // { fx, fy }
-  calB: null  // { fx, fy }
+  calA: null,
+  calB: null
 };
-
-let raceMap = null;
-let editorMap = null;
 
 function showView(viewId) {
   document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
@@ -484,10 +526,22 @@ function showView(viewId) {
     stopRaceSensors();
   }
   if (viewId === 'view-race') {
-    requestAnimationFrame(() => raceMap.fit());
+    requestAnimationFrame(() => {
+      if (isRaceOnline(activeRun?.race)) {
+        raceLeaflet?.invalidateSize();
+      } else {
+        raceMap.fit();
+      }
+    });
   }
   if (viewId === 'view-editor') {
-    requestAnimationFrame(() => editorMap.fit());
+    requestAnimationFrame(() => {
+      if (editorState.mapSource === 'online-mapy') {
+        edLeaflet?.invalidateSize();
+      } else {
+        editorMap.fit();
+      }
+    });
   }
 }
 
@@ -498,10 +552,14 @@ async function init() {
   raceMap = new MapViewer($('race-map-stage'), $('race-map-viewport'), $('race-map-img'), $('race-markers-layer'), null);
   editorMap = new MapViewer($('ed-map-stage'), $('ed-map-viewport'), $('ed-map-img'), $('ed-markers-layer'), onEditorMapClick);
 
+  try {
+    const savedKey = localStorage.getItem(API_KEY_STORAGE);
+    if (savedKey) editorState.mapyApiKey = savedKey;
+  } catch {}
+
   bindEvents();
   registerServiceWorker();
 
-  // Načtení lokálně uloženého stavu
   const [savedNick, savedRace, savedMap, savedRun] = await Promise.all([
     DB.get('nickname'),
     DB.get('raceConfig'),
@@ -515,7 +573,6 @@ async function init() {
 
   renderHome();
 
-  // Pokud jsme online, zkus potichu načíst ./race.json z GitHub Pages
   if (navigator.onLine) {
     await fetchHostedRace(false);
   }
@@ -535,36 +592,48 @@ async function fetchHostedRace(manual) {
       return;
     }
     const cfg = await res.json();
-    if (!isValidBounds(cfg.bounds) || !Array.isArray(cfg.controls)) {
+    const online = isRaceOnline(cfg);
+    if (!Array.isArray(cfg.controls) || (!online && !isValidBounds(cfg.bounds))) {
       if (manual) showToast('Soubor race.json má neplatný formát.');
       return;
     }
+    if (online && !String(cfg.mapyApiKey || '').trim()) {
+      if (manual) showToast('V online race.json chybí mapyApiKey.');
+      return;
+    }
+
     const sameVersion =
       currentRace &&
       currentRace.code === cfg.code &&
       currentRace.updatedAt &&
       currentRace.updatedAt === cfg.updatedAt &&
-      currentMapDataUrl;
+      (online || currentMapDataUrl);
 
     if (!sameVersion || manual) {
-      setBusy('Stahuji mapu závodu do mobilu…');
-      let mapUrlData = cfg.mapDataUrl || null;
-      if (!mapUrlData && cfg.mapFile) {
-        const q = cfg.updatedAt ? `?v=${encodeURIComponent(cfg.updatedAt)}` : '';
-        const imgRes = await fetch(`./${cfg.mapFile}${q}`);
-        if (!imgRes.ok) throw new Error(`Nepodařilo se stáhnout mapu (${cfg.mapFile}).`);
-        const blob = await imgRes.blob();
-        mapUrlData = await blobToDataUrl(blob);
-      }
-      if (!mapUrlData) throw new Error('V race.json chybí odkaz na obrázek mapy.');
+      if (online) {
+        currentRace = { ...cfg };
+        await DB.set('raceConfig', currentRace);
+        if (manual) showToast('Online závod z Mapy.com je připraven.');
+      } else {
+        setBusy('Stahuji mapu závodu do mobilu…');
+        let mapUrlData = cfg.mapDataUrl || null;
+        if (!mapUrlData && cfg.mapFile) {
+          const q = cfg.updatedAt ? `?v=${encodeURIComponent(cfg.updatedAt)}` : '';
+          const imgRes = await fetch(`./${cfg.mapFile}${q}`);
+          if (!imgRes.ok) throw new Error(`Nepodařilo se stáhnout mapu (${cfg.mapFile}).`);
+          const blob = await imgRes.blob();
+          mapUrlData = await blobToDataUrl(blob);
+        }
+        if (!mapUrlData) throw new Error('V race.json chybí odkaz na obrázek mapy.');
 
-      const cleanCfg = { ...cfg };
-      delete cleanCfg.mapDataUrl;
-      currentRace = cleanCfg;
-      currentMapDataUrl = mapUrlData;
-      await DB.set('raceConfig', currentRace);
-      await DB.set('mapDataUrl', currentMapDataUrl);
-      if (manual) showToast('Závod a mapa jsou uložené offline.');
+        const cleanCfg = { ...cfg };
+        delete cleanCfg.mapDataUrl;
+        currentRace = cleanCfg;
+        currentMapDataUrl = mapUrlData;
+        await DB.set('raceConfig', currentRace);
+        await DB.set('mapDataUrl', currentMapDataUrl);
+        if (manual) showToast('Závod a mapa jsou uložené offline.');
+      }
     }
   } catch (err) {
     if (manual) showToast(err.message || 'Nepodařilo se stáhnout závod.');
@@ -575,11 +644,12 @@ async function fetchHostedRace(manual) {
 }
 
 function renderHome() {
-  const ready = Boolean(currentRace && currentMapDataUrl);
+  const ready = isRaceReady(currentRace, currentMapDataUrl);
   const badge = $('race-badge');
   if (ready) {
-    badge.className = 'badge badge-ok';
-    badge.textContent = 'Připraveno offline';
+    const online = isRaceOnline(currentRace);
+    badge.className = online ? 'badge badge-info' : 'badge badge-ok';
+    badge.textContent = online ? 'Online mapa (Mapy.com)' : 'Připraveno offline';
     $('race-title-home').textContent = currentRace.title;
     const modeLbl = currentRace.mode === 'scorelauf' ? 'libovolné pořadí' : 'pevné pořadí';
     $('race-meta-home').textContent = `${currentRace.controls.length} kontrol • ${modeLbl} • tolerance ${currentRace.defaultRadiusMeters} m`;
@@ -587,7 +657,7 @@ function renderHome() {
     badge.className = 'badge badge-muted';
     badge.textContent = 'Chybí mapa';
     $('race-title-home').textContent = 'Žádný závod zatím nenačten';
-    $('race-meta-home').textContent = 'Nahraj race.json + mapu na GitHub Pages, nebo si vytvoř závod v Editoru trati.';
+    $('race-meta-home').textContent = 'Nahraj race.json (+ mapu pro offline režim) na GitHub Pages, nebo si vytvoř závod v Editoru trati.';
   }
 
   const hasNick = $('nickname').value.trim().length > 0;
@@ -602,7 +672,7 @@ function renderHome() {
 }
 
 // =========================================================
-// 6. Režim běžce (mapa, GPS, focení, Wake Lock)
+// 6. Režim běžce (offline obrázek nebo online Leaflet + GPS)
 // =========================================================
 async function startNewRun() {
   const nickname = $('nickname').value.trim();
@@ -610,8 +680,8 @@ async function startNewRun() {
     showToast('Zadej nejdřív svoji přezdívku.');
     return;
   }
-  if (!currentRace || !currentMapDataUrl) {
-    showToast('Nejdřív načti závod s mapou.');
+  if (!isRaceReady(currentRace, currentMapDataUrl)) {
+    showToast('Nejdřív načti platný závod s mapou.');
     return;
   }
   if (activeRun && !activeRun.finishedAt) {
@@ -632,13 +702,65 @@ async function startNewRun() {
 }
 
 function openRaceView() {
-  if (!activeRun || !currentMapDataUrl) return;
+  if (!activeRun) return;
+  const online = isRaceOnline(activeRun.race);
+  if (!online && !currentMapDataUrl) {
+    showToast('Chybí uložený obrázek mapy závodu.');
+    return;
+  }
+
   showView('view-race');
-  raceMap.setImage(currentMapDataUrl, () => {
-    renderRaceMarkers();
-  });
+  $('race-map-stage').classList.toggle('hidden', online);
+  $('race-leaflet-map').classList.toggle('hidden', !online);
+
+  if (online) {
+    initOrUpdateRaceLeaflet();
+  } else {
+    raceMap.setImage(currentMapDataUrl, () => {
+      renderRaceMarkers();
+    });
+  }
+
   renderRaceControls();
   startRaceSensors();
+}
+
+function initOrUpdateRaceLeaflet() {
+  if (!window.L) {
+    showToast('Knihovna Leaflet se nepodařila načíst — zkontroluj připojení k internetu.', 4500);
+    return;
+  }
+  if (!raceLeaflet) {
+    raceLeaflet = L.map('race-leaflet-map', {
+      zoomControl: false,
+      attributionControl: true
+    }).setView([49.8, 15.5], 8);
+    raceLeafletMarkers = L.layerGroup().addTo(raceLeaflet);
+  }
+  if (raceLeafletTiles) {
+    raceLeaflet.removeLayer(raceLeafletTiles);
+  }
+  raceLeafletTiles = buildMapyTileLayer(
+    activeRun.race.mapyLayer || 'outdoor',
+    activeRun.race.mapyApiKey,
+    () => showToast('Dlaždice Mapy.com se nepodařilo načíst (zkontroluj API klíč, HTTP referer nebo signál).', 5000)
+  ).addTo(raceLeaflet);
+
+  setTimeout(() => {
+    raceLeaflet.invalidateSize();
+    renderRaceMarkers();
+    fitRaceLeafletToControls();
+  }, 60);
+}
+
+function fitRaceLeafletToControls() {
+  if (!raceLeaflet || !activeRun?.race?.controls?.length) return;
+  const pts = activeRun.race.controls.map((c) => [c.lat, c.lon]);
+  if (pts.length === 1) {
+    raceLeaflet.setView(pts[0], 16);
+  } else {
+    raceLeaflet.fitBounds(pts, { padding: [45, 45], maxZoom: 17 });
+  }
 }
 
 function startRaceSensors() {
@@ -725,12 +847,50 @@ function getNextOrderedControlId() {
 
 function renderRaceMarkers() {
   if (!activeRun) return;
-  const layer = $('race-markers-layer');
-  layer.innerHTML = '';
   const { bounds, controls, mode, showPlayerGps } = activeRun.race;
   const doneMap = new Map(activeRun.checkins.map((c) => [c.controlId, c]));
   const nextId = mode === 'ordered' ? getNextOrderedControlId() : null;
 
+  if (isRaceOnline(activeRun.race)) {
+    if (!raceLeaflet || !raceLeafletMarkers || !window.L) return;
+    raceLeafletMarkers.clearLayers();
+
+    controls.forEach((ctrl, idx) => {
+      const check = doneMap.get(ctrl.id);
+      const cls = ['map-marker', 'leaflet-ctrl-marker'];
+      if (check) cls.push(check.status === 'ok' ? 'done-ok' : 'done-flag');
+      else if (ctrl.id === nextId) cls.push('next');
+
+      const icon = L.divIcon({
+        className: '',
+        html: `<div class="${cls.join(' ')}">${idx + 1}</div>`,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14]
+      });
+
+      L.marker([ctrl.lat, ctrl.lon], { icon })
+        .on('click', () => {
+          raceLeaflet.setView([ctrl.lat, ctrl.lon], Math.max(raceLeaflet.getZoom(), 16));
+          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}`);
+        })
+        .addTo(raceLeafletMarkers);
+    });
+
+    if (showPlayerGps && lastGps) {
+      const dotIcon = L.divIcon({
+        className: '',
+        html: '<div class="player-dot leaflet-dot"></div>',
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
+      });
+      L.marker([lastGps.lat, lastGps.lon], { icon: dotIcon, interactive: false, zIndexOffset: 500 })
+        .addTo(raceLeafletMarkers);
+    }
+    return;
+  }
+
+  const layer = $('race-markers-layer');
+  layer.innerHTML = '';
   controls.forEach((ctrl, idx) => {
     const { fx, fy } = gpsToFrac(ctrl.lat, ctrl.lon, bounds);
     const el = document.createElement('button');
@@ -1035,7 +1195,7 @@ async function shareHtmlReport() {
 }
 
 // =========================================================
-// 8. Editor trati (kalibrace 2 bodů, kontroly, export)
+// 8. Editor trati (živá mapa Mapy.com / Leaflet + offline obrázek)
 // =========================================================
 function openEditor() {
   showView('view-editor');
@@ -1044,55 +1204,141 @@ function openEditor() {
 }
 
 function loadCurrentIntoEditor() {
-  if (!currentRace || !currentMapDataUrl) {
+  if (!currentRace) {
     showToast('Zatím není žádný závod uložený.');
     return;
   }
   editorState.title = currentRace.title;
   editorState.code = currentRace.code;
   editorState.mode = currentRace.mode || 'ordered';
+  editorState.mapSource = isRaceOnline(currentRace) ? 'online-mapy' : 'offline-image';
+  if (currentRace.mapyApiKey) editorState.mapyApiKey = currentRace.mapyApiKey;
+  editorState.mapyLayer = currentRace.mapyLayer || 'outdoor';
   editorState.defaultRadiusMeters = currentRace.defaultRadiusMeters || 30;
   editorState.showPlayerGps = currentRace.showPlayerGps !== false;
   editorState.mapFile = currentRace.mapFile || 'mapa.jpg';
-  editorState.mapDataUrl = currentMapDataUrl;
-  editorState.bounds = JSON.parse(JSON.stringify(currentRace.bounds));
-  editorState.controls = JSON.parse(JSON.stringify(currentRace.controls));
+  editorState.mapDataUrl = currentMapDataUrl || null;
+  editorState.bounds = currentRace.bounds ? JSON.parse(JSON.stringify(currentRace.bounds)) : null;
+  editorState.controls = JSON.parse(JSON.stringify(currentRace.controls || []));
   editorState.calA = null;
   editorState.calB = null;
   syncEditorInputs();
-  editorMap.setImage(editorState.mapDataUrl, () => renderEditorMapAndList());
+  if (editorState.mapSource === 'offline-image' && editorState.mapDataUrl) {
+    editorMap.setImage(editorState.mapDataUrl, () => renderEditorMapAndList());
+  }
+  renderEditorMapAndList();
   showToast('Aktuální závod načten do editoru.');
+}
+
+function ensureEditorLeaflet(forceTiles = false) {
+  if (!window.L) {
+    $('ed-leaflet-status').textContent = 'Leaflet nelze načíst (jsi offline)';
+    $('ed-leaflet-status').className = 'badge badge-warn';
+    return;
+  }
+
+  if (!edLeaflet) {
+    edLeaflet = L.map('ed-leaflet-map', { zoomControl: true }).setView([49.8, 15.5], 8);
+    edLeafletMarkers = L.layerGroup().addTo(edLeaflet);
+    edLeaflet.on('click', (e) => {
+      if (editorState.mapSource !== 'online-mapy') return;
+      addEditorControl(e.latlng.lat, e.latlng.lng);
+    });
+  }
+
+  const key = editorState.mapyApiKey.trim();
+  const layer = editorState.mapyLayer || 'outdoor';
+  const sig = `${layer}::${key}`;
+
+  if (key && (forceTiles || sig !== edLeafletKeySig)) {
+    if (edLeafletTiles) edLeaflet.removeLayer(edLeafletTiles);
+    edLeafletTiles = buildMapyTileLayer(layer, key, () => {
+      $('ed-leaflet-status').textContent = 'Chyba načtení dlaždic — zkontroluj API klíč / referer';
+      $('ed-leaflet-status').className = 'badge badge-warn';
+      showToast('Mapy.com odmítly načíst dlaždice. Ověř API klíč a HTTP referer.', 5000);
+    }).addTo(edLeaflet);
+    edLeafletKeySig = sig;
+    $('ed-leaflet-status').textContent = `Živá mapa aktivní (${layer})`;
+    $('ed-leaflet-status').className = 'badge badge-ok';
+  } else if (!key) {
+    $('ed-leaflet-status').textContent = 'Zadej API klíč a klepni na Načíst mapu';
+    $('ed-leaflet-status').className = 'badge badge-muted';
+  }
+
+  setTimeout(() => {
+    edLeaflet.invalidateSize();
+    if (editorState.controls.length > 0 && forceTiles) {
+      const pts = editorState.controls.map((c) => [c.lat, c.lon]);
+      if (pts.length === 1) edLeaflet.setView(pts[0], 15);
+      else edLeaflet.fitBounds(pts, { padding: [40, 40], maxZoom: 16 });
+    }
+  }, 60);
+}
+
+function addEditorControl(lat, lon) {
+  const nextId = editorState.controls.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+  editorState.controls.push({
+    id: nextId,
+    code: `K${nextId}`,
+    name: `Kontrola ${nextId}`,
+    hint: '',
+    lat: round6(lat),
+    lon: round6(lon)
+  });
+  renderEditorMapAndList();
 }
 
 function syncEditorInputs() {
   $('ed-title').value = editorState.title;
   $('ed-code').value = editorState.code;
   $('ed-mode').value = editorState.mode;
+  $('ed-map-source').value = editorState.mapSource;
+  $('ed-api-key').value = editorState.mapyApiKey;
+  $('ed-map-layer').value = editorState.mapyLayer;
   $('ed-radius').value = editorState.defaultRadiusMeters;
   $('ed-map-file').value = editorState.mapFile;
   $('ed-show-gps').checked = editorState.showPlayerGps;
 
-  if (editorState.mapDataUrl) {
-    $('ed-map-status').textContent = `Mapa připravena (${editorState.mapFile})`;
-    $('ed-map-status').className = 'badge badge-ok';
-    if ($('ed-map-img').src !== editorState.mapDataUrl) {
-      editorMap.setImage(editorState.mapDataUrl, () => renderEditorMapAndList());
-    }
-  } else {
-    $('ed-map-status').textContent = 'Mapa ještě není nahraná';
-    $('ed-map-status').className = 'badge badge-muted';
-  }
+  const isOnline = editorState.mapSource === 'online-mapy';
+  $('ed-section-online').classList.toggle('hidden', !isOnline);
+  $('ed-section-offline').classList.toggle('hidden', isOnline);
+  $('ed-map-file-wrap').classList.toggle('hidden', isOnline);
+  $('btn-ed-export-bundle').classList.toggle('hidden', isOnline);
 
-  if (isValidBounds(editorState.bounds)) {
-    $('ed-cal-status').textContent = '✅ Mapa zkalibrována';
-    $('ed-cal-status').className = 'badge badge-ok';
-    $('ed-nw-lat').value = editorState.bounds.nw[0];
-    $('ed-nw-lon').value = editorState.bounds.nw[1];
-    $('ed-se-lat').value = editorState.bounds.se[0];
-    $('ed-se-lon').value = editorState.bounds.se[1];
+  $('ed-leaflet-map').classList.toggle('hidden', !isOnline);
+  $('ed-map-stage').classList.toggle('hidden', isOnline);
+
+  $('ed-controls-tip').textContent = isOnline
+    ? 'Klikni kamkoli do živé mapy Mapy.com a přidej kontrolu. Značku můžeš myší přetáhnout.'
+    : 'Přepni nahoře na "+ Přidat kontrolu" a klikej přímo do obrázku mapy.';
+
+  if (isOnline) {
+    ensureEditorLeaflet(false);
   } else {
-    $('ed-cal-status').textContent = 'Zatím nezkalibrováno';
-    $('ed-cal-status').className = 'badge badge-muted';
+    if (editorState.mapDataUrl) {
+      $('ed-map-status').textContent = `Mapa připravena (${editorState.mapFile})`;
+      $('ed-map-status').className = 'badge badge-ok';
+      if ($('ed-map-img').src !== editorState.mapDataUrl) {
+        editorMap.setImage(editorState.mapDataUrl, () => renderEditorMapAndList());
+      } else {
+        requestAnimationFrame(() => editorMap.fit());
+      }
+    } else {
+      $('ed-map-status').textContent = 'Mapa ještě není nahraná';
+      $('ed-map-status').className = 'badge badge-muted';
+    }
+
+    if (isValidBounds(editorState.bounds)) {
+      $('ed-cal-status').textContent = '✅ Mapa zkalibrována';
+      $('ed-cal-status').className = 'badge badge-ok';
+      $('ed-nw-lat').value = editorState.bounds.nw[0];
+      $('ed-nw-lon').value = editorState.bounds.nw[1];
+      $('ed-se-lat').value = editorState.bounds.se[0];
+      $('ed-se-lon').value = editorState.bounds.se[1];
+    } else {
+      $('ed-cal-status').textContent = 'Zatím nezkalibrováno';
+      $('ed-cal-status').className = 'badge badge-muted';
+    }
   }
 }
 
@@ -1122,16 +1368,7 @@ function onEditorMapClick(fx, fy) {
       return;
     }
     const { lat, lon } = fracToGps(fx, fy, editorState.bounds);
-    const nextId = editorState.controls.reduce((m, c) => Math.max(m, c.id), 0) + 1;
-    editorState.controls.push({
-      id: nextId,
-      code: `K${nextId}`,
-      name: `Kontrola ${nextId}`,
-      hint: '',
-      lat: round6(lat),
-      lon: round6(lon)
-    });
-    renderEditorMapAndList();
+    addEditorControl(lat, lon);
   }
 }
 
@@ -1158,6 +1395,7 @@ function tryAutoCalibrate(showFeedback = false) {
 }
 
 function renderEditorMapAndList() {
+  // 1. Offline obrázek markery
   const layer = $('ed-markers-layer');
   layer.innerHTML = '';
 
@@ -1177,7 +1415,6 @@ function renderEditorMapAndList() {
     b.style.top = `${editorState.calB.fy * 100}%`;
     layer.appendChild(b);
   }
-
   if (isValidBounds(editorState.bounds)) {
     editorState.controls.forEach((ctrl, idx) => {
       const { fx, fy } = gpsToFrac(ctrl.lat, ctrl.lon, editorState.bounds);
@@ -1195,6 +1432,32 @@ function renderEditorMapAndList() {
     });
   }
 
+  // 2. Leaflet markery (draggable)
+  if (edLeaflet && edLeafletMarkers && window.L) {
+    edLeafletMarkers.clearLayers();
+    editorState.controls.forEach((ctrl, idx) => {
+      const icon = L.divIcon({
+        className: '',
+        html: `<div class="map-marker leaflet-ctrl-marker">${idx + 1}</div>`,
+        iconSize: [28, 28],
+        iconAnchor: [14, 14]
+      });
+      const marker = L.marker([ctrl.lat, ctrl.lon], { icon, draggable: true });
+      marker.on('dragend', () => {
+        const ll = marker.getLatLng();
+        ctrl.lat = round6(ll.lat);
+        ctrl.lon = round6(ll.lng);
+        renderEditorMapAndList();
+      });
+      marker.on('click', (e) => {
+        L.DomEvent.stopPropagation(e);
+        showToast(`${ctrl.code}: ${ctrl.name} (přetažením posuneš)`);
+      });
+      marker.addTo(edLeafletMarkers);
+    });
+  }
+
+  // 3. Seznam kontrol v panelu
   $('ed-controls-count').textContent = String(editorState.controls.length);
   const list = $('ed-controls-list');
   list.innerHTML = '';
@@ -1203,13 +1466,21 @@ function renderEditorMapAndList() {
     card.className = 'ed-ctrl-card';
     card.innerHTML = `
       <div class="ed-ctrl-top">
-        <strong>#${idx + 1} (${escapeHtml(ctrl.code)})</strong>
+        <button type="button" class="btn-link-inline" data-focus="${ctrl.id}">#${idx + 1} (${escapeHtml(ctrl.code)})</button>
         <button type="button" class="btn btn-outline btn-sm" data-del="${ctrl.id}">Smazat</button>
       </div>
       <input type="text" placeholder="Název místa" value="${escapeHtml(ctrl.name)}" data-name="${ctrl.id}">
       <input type="text" placeholder="Nápověda (volitelná)" value="${escapeHtml(ctrl.hint)}" data-hint="${ctrl.id}">
       <span class="muted tiny mono">${ctrl.lat.toFixed(6)}, ${ctrl.lon.toFixed(6)}</span>
     `;
+    card.querySelector('[data-focus]').addEventListener('click', () => {
+      if (editorState.mapSource === 'online-mapy' && edLeaflet) {
+        edLeaflet.setView([ctrl.lat, ctrl.lon], Math.max(edLeaflet.getZoom(), 16));
+      } else if (isValidBounds(editorState.bounds)) {
+        const { fx, fy } = gpsToFrac(ctrl.lat, ctrl.lon, editorState.bounds);
+        editorMap.centerOnFrac(fx, fy);
+      }
+    });
     card.querySelector('[data-del]').addEventListener('click', () => {
       editorState.controls = editorState.controls.filter((c) => c.id !== ctrl.id);
       renderEditorMapAndList();
@@ -1224,9 +1495,36 @@ function buildRacePayload() {
   editorState.title = $('ed-title').value.trim() || 'Orientační běh';
   editorState.code = $('ed-code').value.trim() || 'TRAT-1';
   editorState.mode = $('ed-mode').value;
+  editorState.mapSource = $('ed-map-source').value;
+  editorState.mapyApiKey = $('ed-api-key').value.trim();
+  editorState.mapyLayer = $('ed-map-layer').value;
   editorState.defaultRadiusMeters = Math.max(5, Math.min(200, Number($('ed-radius').value) || 30));
   editorState.showPlayerGps = $('ed-show-gps').checked;
   editorState.mapFile = $('ed-map-file').value.trim() || 'mapa.jpg';
+
+  if (editorState.controls.length === 0) {
+    showToast('Přidej na mapu aspoň jednu kontrolu.');
+    return null;
+  }
+
+  if (editorState.mapSource === 'online-mapy') {
+    if (!editorState.mapyApiKey) {
+      showToast('Vlož svůj API klíč z developer.mapy.com.');
+      return null;
+    }
+    return {
+      code: editorState.code,
+      title: editorState.title,
+      mode: editorState.mode,
+      mapSource: 'online-mapy',
+      mapyApiKey: editorState.mapyApiKey,
+      mapyLayer: editorState.mapyLayer,
+      showPlayerGps: editorState.showPlayerGps,
+      defaultRadiusMeters: editorState.defaultRadiusMeters,
+      controls: editorState.controls,
+      updatedAt: new Date().toISOString()
+    };
+  }
 
   if (!editorState.mapDataUrl) {
     showToast('Nejdřív nahraj obrázek mapy.');
@@ -1236,14 +1534,11 @@ function buildRacePayload() {
     showToast('Nejdřív mapu zkalibruj (2 body A a B).');
     return null;
   }
-  if (editorState.controls.length === 0) {
-    showToast('Přidej na mapu aspoň jednu kontrolu.');
-    return null;
-  }
   return {
     code: editorState.code,
     title: editorState.title,
     mode: editorState.mode,
+    mapSource: 'offline-image',
     showPlayerGps: editorState.showPlayerGps,
     defaultRadiusMeters: editorState.defaultRadiusMeters,
     mapFile: editorState.mapFile,
@@ -1272,8 +1567,17 @@ function bindEvents() {
     if (!file) return;
     try {
       const cfg = JSON.parse(await file.text());
-      if (!isValidBounds(cfg.bounds) || !Array.isArray(cfg.controls)) {
+      const online = isRaceOnline(cfg);
+      if (!Array.isArray(cfg.controls) || (!online && !isValidBounds(cfg.bounds))) {
         throw new Error('Soubor není platný závod.');
+      }
+      if (online) {
+        if (!String(cfg.mapyApiKey || '').trim()) throw new Error('V online souboru chybí mapyApiKey.');
+        currentRace = { ...cfg };
+        await DB.set('raceConfig', currentRace);
+        renderHome();
+        showToast('Online závod načten.');
+        return;
       }
       let mapData = cfg.mapDataUrl || null;
       if (!mapData && cfg.mapFile) {
@@ -1294,7 +1598,6 @@ function bindEvents() {
     }
   });
 
-  // PWA instalační výzva (Android/Chrome)
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredInstallPrompt = e;
@@ -1309,9 +1612,18 @@ function bindEvents() {
   });
 
   // Závodní pohled
-  $('btn-r-zoom-in').addEventListener('click', () => raceMap.zoomCenter(1.3));
-  $('btn-r-zoom-out').addEventListener('click', () => raceMap.zoomCenter(1 / 1.3));
-  $('btn-r-fit').addEventListener('click', () => raceMap.fit());
+  $('btn-r-zoom-in').addEventListener('click', () => {
+    if (isRaceOnline(activeRun?.race)) raceLeaflet?.zoomIn();
+    else raceMap.zoomCenter(1.3);
+  });
+  $('btn-r-zoom-out').addEventListener('click', () => {
+    if (isRaceOnline(activeRun?.race)) raceLeaflet?.zoomOut();
+    else raceMap.zoomCenter(1 / 1.3);
+  });
+  $('btn-r-fit').addEventListener('click', () => {
+    if (isRaceOnline(activeRun?.race)) fitRaceLeafletToControls();
+    else raceMap.fit();
+  });
   $('btn-r-gps').addEventListener('click', () => {
     if (!activeRun?.race?.showPlayerGps) {
       showToast('V tomto závodu je GPS poloha na mapě vypnutá.');
@@ -1321,13 +1633,20 @@ function bindEvents() {
       showToast('Čekám na GPS signál…');
       return;
     }
-    const { fx, fy } = gpsToFrac(lastGps.lat, lastGps.lon, activeRun.race.bounds);
-    raceMap.centerOnFrac(fx, fy);
+    if (isRaceOnline(activeRun?.race)) {
+      raceLeaflet?.setView([lastGps.lat, lastGps.lon], Math.max(raceLeaflet.getZoom(), 16));
+    } else {
+      const { fx, fy } = gpsToFrac(lastGps.lat, lastGps.lon, activeRun.race.bounds);
+      raceMap.centerOnFrac(fx, fy);
+    }
   });
   $('btn-wakelock').addEventListener('click', toggleWakeLock);
   $('btn-toggle-drawer').addEventListener('click', () => {
     $('race-drawer').classList.toggle('collapsed');
-    requestAnimationFrame(() => raceMap.fit());
+    setTimeout(() => {
+      if (isRaceOnline(activeRun?.race)) raceLeaflet?.invalidateSize();
+      else raceMap.fit();
+    }, 60);
   });
   $('btn-finish-run').addEventListener('click', finishRun);
   $('camera-input').addEventListener('change', (e) => {
@@ -1336,7 +1655,6 @@ function bindEvents() {
     if (file) handlePhotoCaptured(file);
   });
 
-  // Re-acquire Wake Lock po návratu do záložky
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && $('view-race').classList.contains('active') && $('btn-wakelock').classList.contains('active')) {
       navigator.wakeLock?.request('screen').then((wl) => { wakeLock = wl; }).catch(() => {});
@@ -1369,6 +1687,43 @@ function bindEvents() {
   // Editor
   $('btn-ed-back').addEventListener('click', () => { renderHome(); showView('view-home'); });
   $('btn-ed-load-current').addEventListener('click', loadCurrentIntoEditor);
+  $('ed-map-source').addEventListener('change', (e) => {
+    editorState.mapSource = e.target.value;
+    syncEditorInputs();
+    renderEditorMapAndList();
+  });
+
+  $('btn-ed-apply-key').addEventListener('click', () => {
+    editorState.mapyApiKey = $('ed-api-key').value.trim();
+    editorState.mapyLayer = $('ed-map-layer').value;
+    if (!editorState.mapyApiKey) {
+      showToast('Vlož svůj API klíč z developer.mapy.com.');
+      return;
+    }
+    try { localStorage.setItem(API_KEY_STORAGE, editorState.mapyApiKey); } catch {}
+    ensureEditorLeaflet(true);
+    renderEditorMapAndList();
+  });
+
+  $('ed-map-layer').addEventListener('change', () => {
+    editorState.mapyLayer = $('ed-map-layer').value;
+    if (editorState.mapyApiKey.trim()) {
+      ensureEditorLeaflet(true);
+    }
+  });
+
+  $('btn-ed-locate').addEventListener('click', async () => {
+    setBusy('Zjišťuji polohu…');
+    const gps = await getFreshGps(12000);
+    setBusy(null);
+    if (gps.error) {
+      showToast(`Polohu se nepodařilo zjistit: ${gps.error}`);
+      return;
+    }
+    ensureEditorLeaflet(false);
+    edLeaflet?.setView([gps.lat, gps.lon], 15);
+  });
+
   $('btn-mode-cal-a').addEventListener('click', () => setEditorTool('calA'));
   $('btn-mode-cal-b').addEventListener('click', () => setEditorTool('calB'));
   $('btn-mode-control').addEventListener('click', () => setEditorTool('control'));
@@ -1414,12 +1769,16 @@ function bindEvents() {
     const payload = buildRacePayload();
     if (!payload) return;
     downloadFile('race.json', JSON.stringify(payload, null, 2), 'application/json');
-    showToast(`Staženo! Nahraj na GitHub race.json a vedle něj ${payload.mapFile}.`, 5000);
+    if (payload.mapSource === 'online-mapy') {
+      showToast('Staženo! Nahraj race.json na GitHub — obrázek mapy není potřeba.', 5000);
+    } else {
+      showToast(`Staženo! Nahraj na GitHub race.json a vedle něj ${payload.mapFile}.`, 5000);
+    }
   });
 
   $('btn-ed-export-bundle').addEventListener('click', async () => {
     const payload = buildRacePayload();
-    if (!payload) return;
+    if (!payload || payload.mapSource === 'online-mapy') return;
     setBusy('Balím mapu do JSON…');
     try {
       const resp = await fetch(editorState.mapDataUrl);
@@ -1436,9 +1795,11 @@ function bindEvents() {
     const payload = buildRacePayload();
     if (!payload) return;
     currentRace = payload;
-    currentMapDataUrl = editorState.mapDataUrl;
+    if (payload.mapSource === 'offline-image') {
+      currentMapDataUrl = editorState.mapDataUrl;
+      await DB.set('mapDataUrl', currentMapDataUrl);
+    }
     await DB.set('raceConfig', currentRace);
-    await DB.set('mapDataUrl', currentMapDataUrl);
     renderHome();
     showView('view-home');
     showToast('Závod je uložený pro test — zadej přezdívku a dej Start!');

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'orientak-v1';
+const CACHE_NAME = 'orientak-v2';
 const CORE_FILES = [
   './',
   './index.html',
@@ -31,7 +31,6 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Závod a navigace: nejdřív síť (čerstvé změny), offline pád do mezipaměti
   if (url.pathname.endsWith('/race.json') || req.mode === 'navigate') {
     event.respondWith(
       fetch(req)
@@ -47,7 +46,6 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Statické soubory a obrázek mapy: nejdřív mezipaměť
   event.respondWith(
     caches.match(req).then(
       (hit) =>

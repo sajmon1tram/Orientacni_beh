@@ -110,6 +110,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
 .btn-danger { background: var(--danger); color: #fff; }
 .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
 .btn-link { background: none; border: none; color: var(--accent); font-size: 0.84rem; cursor: pointer; padding: 0; }
+.btn-link-inline { background: none; border: none; color: var(--accent); font-weight: 700; cursor: pointer; padding: 0; font-size: 0.9rem; }
 
 .icon-btn {
   background: var(--surface);
@@ -148,19 +149,43 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   padding: max(8px, env(safe-area-inset-top)) 10px 8px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
-  z-index: 20;
+  z-index: 1100;
 }
 .topbar-group { display: flex; align-items: center; gap: 8px; }
 .timer { font-size: 1.12rem; font-weight: 700; }
 
-.map-stage {
+.race-map-area {
   position: relative;
   flex: 1;
+  min-height: 0;
+  background: #060b16;
+  overflow: hidden;
+}
+.map-stage {
+  position: absolute;
+  inset: 0;
   background: #060b16;
   overflow: hidden;
   touch-action: none;
   user-select: none;
 }
+.leaflet-host {
+  position: absolute;
+  inset: 0;
+  background: #0b1220;
+  z-index: 5;
+}
+.leaflet-container {
+  font-family: inherit;
+  background: #0b1220;
+}
+.leaflet-control-attribution {
+  font-size: 10px;
+  background: rgba(15, 23, 42, 0.8) !important;
+  color: #cbd5e1 !important;
+}
+.leaflet-control-attribution a { color: #7dd3fc !important; }
+
 .map-viewport {
   position: absolute;
   top: 0;
@@ -191,6 +216,12 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
   cursor: pointer;
 }
+.map-marker.leaflet-ctrl-marker {
+  position: static;
+  transform: none;
+  width: 28px;
+  height: 28px;
+}
 .map-marker.next { background: #ef4444; box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.35), 0 3px 10px rgba(0, 0, 0, 0.6); }
 .map-marker.done-ok { background: var(--ok); }
 .map-marker.done-flag { background: var(--warn); color: #0f172a; }
@@ -208,22 +239,26 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   transform: translate(-50%, -50%) scale(var(--inv-scale, 1));
   pointer-events: none;
 }
+.player-dot.leaflet-dot {
+  position: static;
+  transform: none;
+}
 
 .map-controls {
   position: absolute;
   right: 12px;
-  bottom: 12px;
+  bottom: 24px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  z-index: 15;
+  z-index: 1050;
 }
 .map-btn {
   width: 42px;
   height: 42px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: rgba(15, 23, 42, 0.9);
+  background: rgba(15, 23, 42, 0.92);
   color: var(--text);
   font-size: 1.25rem;
   font-weight: 700;
@@ -238,7 +273,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   display: flex;
   flex-direction: column;
   padding-bottom: env(safe-area-inset-bottom);
-  z-index: 20;
+  z-index: 1100;
 }
 .drawer.collapsed .controls-list { display: none; }
 .drawer-handle {
@@ -307,7 +342,15 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
 .editor-head h1 { margin: 0 0 4px; }
 .editor-grid { display: grid; grid-template-columns: 390px 1fr; gap: 16px; align-items: start; }
 .editor-map-wrap { position: sticky; top: 16px; }
-.editor-stage { height: 78dvh; min-height: 400px; border: 1px solid var(--border); border-radius: var(--radius); }
+.editor-map-area {
+  position: relative;
+  height: 78dvh;
+  min-height: 400px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: #060b16;
+}
 
 .mode-pills { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .pill {
@@ -348,7 +391,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   padding: 10px 16px;
   border-radius: 999px;
   font-size: 0.88rem;
-  z-index: 100;
+  z-index: 2000;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
   max-width: 92vw;
   text-align: center;
@@ -360,7 +403,7 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 90;
+  z-index: 1900;
 }
 .overlay-card {
   background: var(--surface);
@@ -383,6 +426,6 @@ input:focus, select:focus { outline: 2px solid var(--accent); border-color: tran
 @media (max-width: 860px) {
   .editor-grid { grid-template-columns: 1fr; }
   .editor-map-wrap { position: static; order: -1; }
-  .editor-stage { height: 55dvh; min-height: 320px; }
+  .editor-map-area { height: 55dvh; min-height: 320px; }
   .stats-grid { grid-template-columns: repeat(2, 1fr); }
 }
