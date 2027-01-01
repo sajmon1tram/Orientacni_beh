@@ -49,12 +49,69 @@ const DB = {
 };
 
 // =========================================================
-// 2. Pomocné funkce (Mapy.com dlaždice, Mercator, GPS, komprese)
+// 2. Konstanty a pomocné funkce (Mapy.com, Mercator, GPS, Base64)
 // =========================================================
 const $ = (id) => document.getElementById(id);
-const API_KEY_STORAGE = 'orientak_mapy_api_key';
+const STORAGE_KEYS = {
+  mapyApiKey: 'orientak_mapy_api_key',
+  ghToken: 'orientak_gh_token',
+  ghRepo: 'orientak_gh_repo',
+  ghBranch: 'orientak_gh_branch'
+};
 const MAPY_ATTRIBUTION = '<a href="https://api.mapy.com/copyright" target="_blank" rel="noopener">&copy; Seznam.cz a.s. a další</a> | Mapy.com';
 const VALID_MAPY_LAYERS = new Set(['outdoor', 'basic', 'aerial', 'winter']);
+
+function readLocal(key, fallback = '') {
+  try {
+    const v = localStorage.getItem(key);
+    return v !== null ? v : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocal(key, val) {
+  try {
+    if (val) localStorage.setItem(key, val);
+    else localStorage.removeItem(key);
+  } catch {}
+}
+
+function makeUid() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function utf8ToBase64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function dataUrlToBase64(dataUrl) {
+  const idx = String(dataUrl || '').indexOf(',');
+  if (idx < 0) return null;
+  return dataUrl.slice(idx + 1);
+}
+
+function isValidHttpsUrl(raw) {
+  if (!raw) return false;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function getRaceUploadUrl(race) {
+  const url = String(race?.uploadUrl || '').trim();
+  return isValidHttpsUrl(url) ? url : '';
+}
 
 function buildMapyTileLayer(layerName, apiKey, onTileError) {
   const safeLayer = VALID_MAPY_LAYERS.has(layerName) ? layerName : 'outdoor';
@@ -320,7 +377,316 @@ function getFreshGps(timeoutMs = 15000) {
 }
 
 // =========================================================
-// 3. Offline prohlížeč obrázkové mapy (pan, kolečko, pinch)
+// 3. Komunikace s Google Apps Script (fronta bez ztráty dat)
+// =========================================================
+let uploadQueueBusy = false;
+
+async function postToAppsScript(url, payload, timeoutMs = 30000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    // text/plain obejde CORS OPTIONS preflight, se kterým si Apps Script neporadí
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error('Server nevrátil JSON (zkontroluj, že Web App má přístup nastavený na Anyone / Kdokoli).');
+    }
+    if (!res.ok || !json.ok) {
+      const err = new Error(json?.error || `HTTP chyba ${res.status}`);
+      err.code = json?.code || '';
+      throw err;
+    }
+    return json;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Vypršel čas připojení (slabý signál).');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getPendingCheckinsCount(run = activeRun) {
+  if (!run || !getRaceUploadUrl(run.race)) return 0;
+  return run.checkins.filter((c) => c.uploadStatus && c.uploadStatus !== 'uploaded' && c.uploadStatus !== 'local-only').length;
+}
+
+function hasPendingFinishUpload(run = activeRun) {
+  return Boolean(run && run.finishedAt && getRaceUploadUrl(run.race) && run.finishUploadStatus !== 'uploaded');
+}
+
+function refreshUploadUi() {
+  if ($('view-race').classList.contains('active')) {
+    updateRaceUploadBadge();
+    renderRaceControls();
+  }
+  if ($('view-finish').classList.contains('active')) {
+    renderFinishUploadStatus();
+    renderFinishTableAndGallery();
+  }
+}
+
+function updateRaceUploadBadge() {
+  const badge = $('upload-badge');
+  if (!badge) return;
+  if (!activeRun || !getRaceUploadUrl(activeRun.race)) {
+    badge.classList.add('hidden');
+    return;
+  }
+  badge.classList.remove('hidden');
+  const total = activeRun.checkins.length;
+  const uploaded = activeRun.checkins.filter((c) => c.uploadStatus === 'uploaded').length;
+  const errors = activeRun.checkins.filter((c) => c.uploadStatus === 'error').length;
+  const uploading = activeRun.checkins.some((c) => c.uploadStatus === 'uploading');
+
+  if (total === 0) {
+    badge.className = 'badge badge-muted badge-btn';
+    badge.textContent = 'Drive';
+  } else if (uploading) {
+    badge.className = 'badge badge-info badge-btn';
+    badge.textContent = `↑ ${uploaded}/${total}`;
+  } else if (errors > 0) {
+    badge.className = 'badge badge-err badge-btn';
+    badge.textContent = `⚠ ${uploaded}/${total}`;
+  } else if (uploaded < total) {
+    badge.className = 'badge badge-warn badge-btn';
+    badge.textContent = `↑ ${uploaded}/${total}`;
+  } else {
+    badge.className = 'badge badge-ok badge-btn';
+    badge.textContent = `✓ ${uploaded}/${total}`;
+  }
+}
+
+async function flushUploadQueue(manual = false) {
+  if (!activeRun) return;
+  const url = getRaceUploadUrl(activeRun.race);
+  if (!url) return;
+
+  if (!navigator.onLine) {
+    if (manual) showToast('Jsi offline — fotky zůstanou v mobilu a odešlou se po obnovení signálu.');
+    refreshUploadUi();
+    return;
+  }
+  if (uploadQueueBusy) {
+    if (manual) showToast('Odesílání už probíhá…');
+    return;
+  }
+
+  uploadQueueBusy = true;
+  let badPinHit = false;
+  let sentCount = 0;
+
+  try {
+    const startMs = new Date(activeRun.startedAt).getTime();
+
+    // 1. Poslat po jedné všechny neodeslané fotky
+    for (const entry of activeRun.checkins) {
+      if (entry.uploadStatus === 'uploaded' || entry.uploadStatus === 'local-only') continue;
+      if (entry.uploadCode === 'BAD_PIN' && !manual) continue;
+
+      if (!entry.uploadId) entry.uploadId = makeUid();
+      const base64 = dataUrlToBase64(entry.photoDataUrl);
+      if (!base64) {
+        entry.uploadStatus = 'error';
+        entry.uploadError = 'Chybí obrazová data fotky.';
+        continue;
+      }
+
+      entry.uploadStatus = 'uploading';
+      entry.uploadError = '';
+      entry.uploadCode = '';
+      entry.uploadAttempts = (entry.uploadAttempts || 0) + 1;
+      await DB.set('activeRun', activeRun);
+      refreshUploadUi();
+
+      const elapsedSec = Math.max(0, Math.round((new Date(entry.capturedAt).getTime() - startMs) / 1000));
+      try {
+        const resp = await postToAppsScript(url, {
+          action: 'upload',
+          pin: activeRun.uploadPin || '',
+          uploadId: entry.uploadId,
+          raceCode: activeRun.race.code,
+          raceTitle: activeRun.race.title,
+          runner: activeRun.nickname,
+          runId: activeRun.id,
+          startedAt: activeRun.startedAt,
+          controlCode: entry.controlCode,
+          controlName: entry.controlName,
+          capturedAt: entry.capturedAt,
+          elapsedSec,
+          lat: entry.lat,
+          lon: entry.lon,
+          accuracyM: entry.accuracyM,
+          distanceM: entry.distanceM,
+          status: entry.status,
+          reason: entry.reason,
+          photoBase64: base64,
+          mimeType: 'image/jpeg'
+        });
+
+        entry.uploadStatus = 'uploaded';
+        entry.uploadedAt = new Date().toISOString();
+        entry.uploadError = '';
+        entry.uploadCode = '';
+        if (resp.fileUrl) entry.driveUrl = resp.fileUrl;
+        sentCount++;
+      } catch (err) {
+        entry.uploadStatus = 'error';
+        entry.uploadError = err.message || 'Odeslání selhalo';
+        entry.uploadCode = err.code || '';
+        if (err.code === 'BAD_PIN') {
+          badPinHit = true;
+          await DB.set('activeRun', activeRun);
+          refreshUploadUi();
+          break;
+        }
+      }
+      await DB.set('activeRun', activeRun);
+      refreshUploadUi();
+    }
+
+    // 2. Jakmile je závod dokončen a nedošlo k chybě PINu, odeslat i cílový souhrn
+    if (!badPinHit && activeRun.finishedAt && activeRun.finishUploadStatus !== 'uploaded') {
+      const okCount = activeRun.checkins.filter((c) => c.status === 'ok').length;
+      const flagCount = activeRun.checkins.length - okCount;
+      try {
+        await postToAppsScript(url, {
+          action: 'finish',
+          pin: activeRun.uploadPin || '',
+          raceCode: activeRun.race.code,
+          raceTitle: activeRun.race.title,
+          runner: activeRun.nickname,
+          runId: activeRun.id,
+          startedAt: activeRun.startedAt,
+          finishedAt: activeRun.finishedAt,
+          durationSec: Math.round(getRunDurationSec()),
+          foundCount: activeRun.checkins.length,
+          totalCount: activeRun.race.controls.length,
+          okCount,
+          flagCount
+        }, 20000);
+        activeRun.finishUploadStatus = 'uploaded';
+        activeRun.finishUploadError = '';
+        activeRun.finishUploadCode = '';
+        sentCount++;
+      } catch (err) {
+        activeRun.finishUploadStatus = 'error';
+        activeRun.finishUploadError = err.message || 'Souhrn se nepodařilo odeslat';
+        activeRun.finishUploadCode = err.code || '';
+        if (err.code === 'BAD_PIN') badPinHit = true;
+      }
+      await DB.set('activeRun', activeRun);
+    }
+
+    if (badPinHit) {
+      showToast('Neplatný PIN závodu — fotky zůstaly v mobilu. Zadej správný PIN v cíli.', 5000);
+    } else if (manual) {
+      const left = getPendingCheckinsCount(activeRun);
+      if (left === 0 && !hasPendingFinishUpload(activeRun)) {
+        showToast('Všechny fotky i souhrn jsou bezpečně u pořadatele!');
+      } else if (sentCount > 0) {
+        showToast(`Odesláno ${sentCount} položek, zbývá ${left} fotek.`);
+      } else {
+        showToast('Nepodařilo se odeslat čekající fotky — zkontroluj signál.', 4000);
+      }
+    }
+  } finally {
+    uploadQueueBusy = false;
+    refreshUploadUi();
+  }
+}
+
+// =========================================================
+// 4. GitHub REST API nahrávání (race.json i offline mapa)
+// =========================================================
+function normalizeGitHubRepo(raw) {
+  let clean = String(raw || '').trim();
+  clean = clean.replace(/^https?:\/\/github\.com\//i, '');
+  clean = clean.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) return null;
+  return clean;
+}
+
+function encodeGitHubPath(path) {
+  return String(path || '')
+    .split('/')
+    .map((p) => encodeURIComponent(p))
+    .join('/');
+}
+
+async function githubPutFile({ repo, branch, token, path, base64Content, message }) {
+  const apiBase = `https://api.github.com/repos/${repo}/contents/${encodeGitHubPath(path)}`;
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${token}`,
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+
+  let sha = null;
+  const getRes = await fetch(`${apiBase}?ref=${encodeURIComponent(branch)}`, {
+    method: 'GET',
+    headers,
+    cache: 'no-store'
+  });
+
+  if (getRes.ok) {
+    const info = await getRes.json();
+    sha = info.sha || null;
+  } else if (getRes.status !== 404) {
+    throw formatGitHubError(getRes.status, await safeReadGitHubMsg(getRes));
+  }
+
+  const body = {
+    message,
+    content: base64Content,
+    branch
+  };
+  if (sha) body.sha = sha;
+
+  const putRes = await fetch(apiBase, {
+    method: 'PUT',
+    headers: {
+      ...headers,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+
+  if (!putRes.ok) {
+    throw formatGitHubError(putRes.status, await safeReadGitHubMsg(putRes));
+  }
+  return await putRes.json();
+}
+
+async function safeReadGitHubMsg(res) {
+  try {
+    const j = await res.json();
+    return j?.message || '';
+  } catch {
+    return '';
+  }
+}
+
+function formatGitHubError(status, detail) {
+  if (status === 401) return new Error('Neplatný nebo vypršený GitHub token (401).');
+  if (status === 403) return new Error('Token nemá oprávnění Contents: Read and write pro tento repozitář (403).');
+  if (status === 404) return new Error('Repozitář nebo větev nenalezena — zkontroluj název, větev a přístup tokenu (404).');
+  if (status === 409) return new Error('Konflikt verzí na GitHubu — zkus kliknout ještě jednou (409).');
+  return new Error(`GitHub chyba (${status})${detail ? ': ' + detail : ''}`);
+}
+
+// =========================================================
+// 5. Offline prohlížeč obrázkové mapy (pan, kolečko, pinch)
 // =========================================================
 class MapViewer {
   constructor(stageEl, viewportEl, imgEl, markersLayerEl, onClick) {
@@ -477,7 +843,7 @@ class MapViewer {
 }
 
 // =========================================================
-// 4. Stav aplikace a Leaflet instance
+// 6. Stav aplikace a Leaflet instance
 // =========================================================
 let currentRace = null;
 let currentMapDataUrl = null;
@@ -488,6 +854,7 @@ let gpsWatchId = null;
 let lastGps = null;
 let wakeLock = null;
 let deferredInstallPrompt = null;
+let urlPinLoaded = '';
 
 let raceMap = null;
 let editorMap = null;
@@ -510,13 +877,18 @@ const editorState = {
   mapyLayer: 'outdoor',
   defaultRadiusMeters: 30,
   showPlayerGps: true,
+  uploadUrl: '',
+  uploadPinRequired: true,
   mapFile: 'mapa.jpg',
   mapDataUrl: null,
   bounds: null,
   controls: [],
   tool: 'calA',
   calA: null,
-  calB: null
+  calB: null,
+  ghRepo: 'sajmon1tram/Orientacni_beh',
+  ghBranch: 'main',
+  ghToken: ''
 };
 
 function showView(viewId) {
@@ -546,15 +918,24 @@ function showView(viewId) {
 }
 
 // =========================================================
-// 5. Inicializace a načtení závodu z GitHub Pages / IDB
+// 7. Inicializace a načtení závodu z GitHub Pages / IDB
 // =========================================================
 async function init() {
   raceMap = new MapViewer($('race-map-stage'), $('race-map-viewport'), $('race-map-img'), $('race-markers-layer'), null);
   editorMap = new MapViewer($('ed-map-stage'), $('ed-map-viewport'), $('ed-map-img'), $('ed-markers-layer'), onEditorMapClick);
 
+  editorState.mapyApiKey = readLocal(STORAGE_KEYS.mapyApiKey, '');
+  editorState.ghToken = readLocal(STORAGE_KEYS.ghToken, '');
+  editorState.ghRepo = readLocal(STORAGE_KEYS.ghRepo, 'sajmon1tram/Orientacni_beh');
+  editorState.ghBranch = readLocal(STORAGE_KEYS.ghBranch, 'main');
+
   try {
-    const savedKey = localStorage.getItem(API_KEY_STORAGE);
-    if (savedKey) editorState.mapyApiKey = savedKey;
+    const params = new URLSearchParams(window.location.search);
+    const pinParam = (params.get('pin') || '').trim();
+    if (pinParam) {
+      urlPinLoaded = pinParam;
+      $('upload-pin').value = pinParam;
+    }
   } catch {}
 
   bindEvents();
@@ -575,6 +956,12 @@ async function init() {
 
   if (navigator.onLine) {
     await fetchHostedRace(false);
+    if (activeRun && getPendingCheckinsCount(activeRun) + (hasPendingFinishUpload(activeRun) ? 1 : 0) > 0) {
+      flushUploadQueue(false);
+    }
+  }
+  if (urlPinLoaded) {
+    showToast('PIN závodu načten z odkazu.');
   }
 }
 
@@ -646,6 +1033,9 @@ async function fetchHostedRace(manual) {
 function renderHome() {
   const ready = isRaceReady(currentRace, currentMapDataUrl);
   const badge = $('race-badge');
+  const uploadUrl = getRaceUploadUrl(currentRace);
+  const needPin = Boolean(uploadUrl && currentRace?.uploadPinRequired !== false);
+
   if (ready) {
     const online = isRaceOnline(currentRace);
     badge.className = online ? 'badge badge-info' : 'badge badge-ok';
@@ -660,8 +1050,15 @@ function renderHome() {
     $('race-meta-home').textContent = 'Nahraj race.json (+ mapu pro offline režim) na GitHub Pages, nebo si vytvoř závod v Editoru trati.';
   }
 
+  $('race-upload-home').classList.toggle('hidden', !uploadUrl);
+  $('home-pin-wrap').classList.toggle('hidden', !uploadUrl);
+  $('home-pin-hint').textContent = needPin
+    ? (urlPinLoaded ? 'PIN je předvyplněn z odkazu.' : 'Pořadatel vyžaduje PIN pro automatické odesílání fotek.')
+    : 'Volitelné (nech prázdné, pokud závod nemá PIN).';
+
   const hasNick = $('nickname').value.trim().length > 0;
-  $('btn-start').disabled = !(ready && hasNick);
+  const hasPin = !needPin || $('upload-pin').value.trim().length > 0;
+  $('btn-start').disabled = !(ready && hasNick && hasPin);
 
   if (activeRun && !activeRun.finishedAt) {
     $('btn-resume').classList.remove('hidden');
@@ -672,7 +1069,7 @@ function renderHome() {
 }
 
 // =========================================================
-// 6. Režim běžce (offline obrázek nebo online Leaflet + GPS)
+// 8. Režim běžce (offline obrázek nebo online Leaflet + GPS)
 // =========================================================
 async function startNewRun() {
   const nickname = $('nickname').value.trim();
@@ -684,17 +1081,26 @@ async function startNewRun() {
     showToast('Nejdřív načti platný závod s mapou.');
     return;
   }
+  const uploadUrl = getRaceUploadUrl(currentRace);
+  const pin = $('upload-pin').value.trim();
+  if (uploadUrl && currentRace.uploadPinRequired !== false && !pin) {
+    showToast('Zadej PIN závodu od pořadatele.');
+    return;
+  }
   if (activeRun && !activeRun.finishedAt) {
     const ok = confirm('Máš rozběhnutý předchozí závod. Chceš ho zahodit a začít znovu?');
     if (!ok) return;
   }
   await DB.set('nickname', nickname);
   activeRun = {
-    id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+    id: makeUid(),
     nickname,
+    uploadPin: pin,
     race: JSON.parse(JSON.stringify(currentRace)),
     startedAt: new Date().toISOString(),
     finishedAt: null,
+    finishUploadStatus: uploadUrl ? 'pending' : 'local-only',
+    finishUploadError: '',
     checkins: []
   };
   await DB.set('activeRun', activeRun);
@@ -722,7 +1128,12 @@ function openRaceView() {
   }
 
   renderRaceControls();
+  updateRaceUploadBadge();
   startRaceSensors();
+
+  if (getPendingCheckinsCount(activeRun) > 0 && navigator.onLine) {
+    flushUploadQueue(false);
+  }
 }
 
 function initOrUpdateRaceLeaflet() {
@@ -925,6 +1336,14 @@ function renderRaceMarkers() {
   }
 }
 
+function getUploadTagInfo(check) {
+  if (!check || check.uploadStatus === 'local-only' || !check.uploadStatus) return null;
+  if (check.uploadStatus === 'uploaded') return { cls: 'text-ok', text: '✓ odesláno na Drive' };
+  if (check.uploadStatus === 'uploading') return { cls: 'muted', text: '↑ odesílám…' };
+  if (check.uploadStatus === 'error') return { cls: 'text-err', text: `⚠ chyba odeslání${check.uploadError ? ': ' + check.uploadError : ''}` };
+  return { cls: 'text-warn', text: '⏳ čeká na odeslání' };
+}
+
 function renderRaceControls() {
   if (!activeRun) return;
   const { controls, mode } = activeRun.race;
@@ -949,6 +1368,7 @@ function renderRaceControls() {
     const info = document.createElement('div');
     info.className = 'control-info';
     const label = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
+    const upTag = getUploadTagInfo(check);
     info.innerHTML = `
       <div class="control-name">${escapeHtml(label)}</div>
       <div class="control-hint">${escapeHtml(
@@ -958,6 +1378,7 @@ function renderRaceControls() {
               : `⚠️ ${check.reason}`)
           : (ctrl.hint || 'Vyfoť fyzickou značku u kontroly')
       )}</div>
+      ${upTag ? `<div class="upload-tag ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}
     `;
 
     const btn = document.createElement('button');
@@ -1011,6 +1432,7 @@ async function handlePhotoCaptured(file) {
       }
     }
 
+    const hasUpload = Boolean(getRaceUploadUrl(activeRun.race));
     const entry = {
       controlId: ctrl.id,
       controlCode: ctrl.code || `K${ctrl.id}`,
@@ -1022,7 +1444,13 @@ async function handlePhotoCaptured(file) {
       distanceM,
       status,
       reason,
-      photoDataUrl
+      photoDataUrl,
+      uploadId: makeUid(),
+      uploadStatus: hasUpload ? 'pending' : 'local-only',
+      uploadError: '',
+      uploadCode: '',
+      uploadAttempts: 0,
+      driveUrl: ''
     };
 
     const existingIdx = activeRun.checkins.findIndex((c) => c.controlId === ctrl.id);
@@ -1032,7 +1460,16 @@ async function handlePhotoCaptured(file) {
     await DB.set('activeRun', activeRun);
     renderRaceControls();
     renderRaceMarkers();
-    showToast(status === 'ok' ? `Kontrola uložena (OK, ${distanceM} m)` : `Uloženo k ověření: ${reason}`, 4000);
+    updateRaceUploadBadge();
+
+    const baseMsg = status === 'ok'
+      ? `Kontrola uložena (OK, ${distanceM} m)`
+      : `Uloženo k ověření: ${reason}`;
+    showToast(hasUpload ? `${baseMsg} — odesílám pořadateli…` : baseMsg, 4000);
+
+    if (hasUpload) {
+      flushUploadQueue(false);
+    }
   } catch (err) {
     showToast(`Chyba při ukládání fotky: ${err.message}`);
   } finally {
@@ -1049,13 +1486,20 @@ async function finishRun() {
     if (!ok) return;
   }
   activeRun.finishedAt = new Date().toISOString();
+  if (getRaceUploadUrl(activeRun.race)) {
+    activeRun.finishUploadStatus = 'pending';
+    activeRun.finishUploadError = '';
+  }
   await DB.set('activeRun', activeRun);
   renderFinishView();
   showView('view-finish');
+  if (getRaceUploadUrl(activeRun.race)) {
+    flushUploadQueue(false);
+  }
 }
 
 // =========================================================
-// 7. Výsledková obrazovka a sdílení bez serveru
+// 9. Výsledková obrazovka, stav odeslání a sdílení
 // =========================================================
 function getSortedCheckins() {
   return [...activeRun.checkins].sort((a, b) => new Date(a.capturedAt) - new Date(b.capturedAt));
@@ -1070,7 +1514,6 @@ function renderFinishView() {
   const checkins = getSortedCheckins();
   const okCount = checkins.filter((c) => c.status === 'ok').length;
   const flagCount = checkins.length - okCount;
-  const startMs = new Date(activeRun.startedAt).getTime();
 
   $('finish-title').textContent = activeRun.race.title;
   $('finish-sub').textContent = `Běžec: ${activeRun.nickname} • ${new Date(activeRun.finishedAt).toLocaleString('cs-CZ')}`;
@@ -1079,6 +1522,61 @@ function renderFinishView() {
   $('stat-ok').textContent = String(okCount);
   $('stat-flag').textContent = String(flagCount);
 
+  renderFinishUploadStatus();
+  renderFinishTableAndGallery();
+}
+
+function renderFinishUploadStatus() {
+  const card = $('finish-upload-card');
+  if (!activeRun || !getRaceUploadUrl(activeRun.race)) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+
+  const total = activeRun.checkins.length;
+  const uploaded = activeRun.checkins.filter((c) => c.uploadStatus === 'uploaded').length;
+  const pending = getPendingCheckinsCount(activeRun);
+  const badPin = activeRun.checkins.some((c) => c.uploadCode === 'BAD_PIN') || activeRun.finishUploadCode === 'BAD_PIN';
+  const finishLeft = hasPendingFinishUpload(activeRun);
+  const uploading = activeRun.checkins.some((c) => c.uploadStatus === 'uploading');
+
+  const badge = $('finish-upload-badge');
+  const text = $('finish-upload-status');
+  const retryBtn = $('btn-retry-uploads');
+  const pinWrap = $('finish-pin-wrap');
+
+  pinWrap.classList.toggle('hidden', !badPin);
+  if (badPin && !$('finish-pin').value) {
+    $('finish-pin').value = activeRun.uploadPin || '';
+  }
+
+  if (uploading) {
+    badge.className = 'badge badge-info';
+    badge.textContent = 'Odesílám…';
+    text.textContent = `Odesláno ${uploaded} z ${total} fotek. Počkej chvilku, ať se vše bezpečně nahraje.`;
+    retryBtn.classList.add('hidden');
+  } else if (pending === 0 && !finishLeft) {
+    badge.className = 'badge badge-ok';
+    badge.textContent = 'Vše odesláno';
+    text.textContent = `Pořadateli dorazilo všech ${uploaded}/${total} fotek i cílový čas.`;
+    retryBtn.classList.add('hidden');
+  } else {
+    badge.className = badPin ? 'badge badge-err' : 'badge badge-warn';
+    badge.textContent = badPin ? 'Neplatný PIN' : `Zbývá ${pending} fotek`;
+    text.textContent = badPin
+      ? 'Odeslání bylo odmítnuto kvůli PINu. Zadej správný kód od pořadatele a klepni na Odeslat.'
+      : `Odesláno ${uploaded}/${total} fotek${finishLeft ? ' (cílový souhrn ještě čeká)' : ''}. Až budeš mít signál, odešli zbytek.`;
+    retryBtn.classList.remove('hidden');
+    retryBtn.textContent = pending > 0 ? `Odeslat neodeslané fotky (${pending})` : 'Odeslat cílový souhrn';
+  }
+}
+
+function renderFinishTableAndGallery() {
+  if (!activeRun) return;
+  const checkins = getSortedCheckins();
+  const startMs = new Date(activeRun.startedAt).getTime();
+
   const tbody = $('finish-table-body');
   tbody.innerHTML = '';
   let prevMs = startMs;
@@ -1086,8 +1584,9 @@ function renderFinishView() {
     const ms = new Date(c.capturedAt).getTime();
     const tr = document.createElement('tr');
     const gpsText = c.distanceM !== null ? `${c.distanceM} m (±${c.accuracyM} m)` : 'Bez GPS';
+    const upTag = getUploadTagInfo(c);
     tr.innerHTML = `
-      <td><strong>${escapeHtml(c.controlCode)}</strong> ${escapeHtml(c.controlName)}</td>
+      <td><strong>${escapeHtml(c.controlCode)}</strong> ${escapeHtml(c.controlName)}${upTag ? `<div class="tiny ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}</td>
       <td class="mono">${formatDuration((ms - startMs) / 1000)}</td>
       <td class="mono">${formatDuration((ms - prevMs) / 1000)}</td>
       <td>${escapeHtml(gpsText)}</td>
@@ -1102,12 +1601,18 @@ function renderFinishView() {
   checkins.forEach((c) => {
     const card = document.createElement('div');
     card.className = 'photo-card';
+    const upTag = getUploadTagInfo(c);
+    const driveHtml = c.driveUrl && isValidHttpsUrl(c.driveUrl)
+      ? `<a class="drive-link" href="${escapeHtml(c.driveUrl)}" target="_blank" rel="noopener">Otevřít na Drive ↗</a>`
+      : '';
     card.innerHTML = `
       <img src="${c.photoDataUrl}" alt="${escapeHtml(c.controlCode)}">
       <div class="photo-meta">
         <strong>${escapeHtml(c.controlCode)}</strong>
         <span class="badge ${c.status === 'ok' ? 'badge-ok' : 'badge-warn'}">${c.status === 'ok' ? 'OK' : '⚠️'}</span>
         <div class="muted">${escapeHtml(c.reason)}</div>
+        ${upTag ? `<div class="tiny ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}
+        ${driveHtml}
       </div>
     `;
     gallery.appendChild(card);
@@ -1195,7 +1700,7 @@ async function shareHtmlReport() {
 }
 
 // =========================================================
-// 8. Editor trati (živá mapa Mapy.com / Leaflet + offline obrázek)
+// 10. Editor trati (Mapy.com / Leaflet + Drive + GitHub API)
 // =========================================================
 function openEditor() {
   showView('view-editor');
@@ -1216,6 +1721,8 @@ function loadCurrentIntoEditor() {
   editorState.mapyLayer = currentRace.mapyLayer || 'outdoor';
   editorState.defaultRadiusMeters = currentRace.defaultRadiusMeters || 30;
   editorState.showPlayerGps = currentRace.showPlayerGps !== false;
+  editorState.uploadUrl = currentRace.uploadUrl || '';
+  editorState.uploadPinRequired = currentRace.uploadPinRequired !== false;
   editorState.mapFile = currentRace.mapFile || 'mapa.jpg';
   editorState.mapDataUrl = currentMapDataUrl || null;
   editorState.bounds = currentRace.bounds ? JSON.parse(JSON.stringify(currentRace.bounds)) : null;
@@ -1298,11 +1805,17 @@ function syncEditorInputs() {
   $('ed-radius').value = editorState.defaultRadiusMeters;
   $('ed-map-file').value = editorState.mapFile;
   $('ed-show-gps').checked = editorState.showPlayerGps;
+  $('ed-upload-url').value = editorState.uploadUrl;
+  $('ed-upload-pin-required').checked = editorState.uploadPinRequired;
+  $('ed-gh-repo').value = editorState.ghRepo;
+  $('ed-gh-branch').value = editorState.ghBranch;
+  $('ed-gh-token').value = editorState.ghToken;
 
   const isOnline = editorState.mapSource === 'online-mapy';
   $('ed-section-online').classList.toggle('hidden', !isOnline);
   $('ed-section-offline').classList.toggle('hidden', isOnline);
   $('ed-map-file-wrap').classList.toggle('hidden', isOnline);
+  $('ed-gh-upload-map-wrap').classList.toggle('hidden', isOnline);
   $('btn-ed-export-bundle').classList.toggle('hidden', isOnline);
 
   $('ed-leaflet-map').classList.toggle('hidden', !isOnline);
@@ -1500,12 +2013,26 @@ function buildRacePayload() {
   editorState.mapyLayer = $('ed-map-layer').value;
   editorState.defaultRadiusMeters = Math.max(5, Math.min(200, Number($('ed-radius').value) || 30));
   editorState.showPlayerGps = $('ed-show-gps').checked;
+  editorState.uploadUrl = $('ed-upload-url').value.trim();
+  editorState.uploadPinRequired = $('ed-upload-pin-required').checked;
   editorState.mapFile = $('ed-map-file').value.trim() || 'mapa.jpg';
+
+  if (editorState.uploadUrl && !isValidHttpsUrl(editorState.uploadUrl)) {
+    showToast('URL pro Google Apps Script musí začínat https://');
+    return null;
+  }
 
   if (editorState.controls.length === 0) {
     showToast('Přidej na mapu aspoň jednu kontrolu.');
     return null;
   }
+
+  const uploadMeta = editorState.uploadUrl
+    ? {
+        uploadUrl: editorState.uploadUrl,
+        uploadPinRequired: editorState.uploadPinRequired
+      }
+    : {};
 
   if (editorState.mapSource === 'online-mapy') {
     if (!editorState.mapyApiKey) {
@@ -1521,6 +2048,7 @@ function buildRacePayload() {
       mapyLayer: editorState.mapyLayer,
       showPlayerGps: editorState.showPlayerGps,
       defaultRadiusMeters: editorState.defaultRadiusMeters,
+      ...uploadMeta,
       controls: editorState.controls,
       updatedAt: new Date().toISOString()
     };
@@ -1534,6 +2062,10 @@ function buildRacePayload() {
     showToast('Nejdřív mapu zkalibruj (2 body A a B).');
     return null;
   }
+  if (editorState.mapFile.includes('..') || editorState.mapFile.startsWith('/')) {
+    showToast('Neplatný název souboru mapy (použij např. mapa.jpg).');
+    return null;
+  }
   return {
     code: editorState.code,
     title: editorState.title,
@@ -1543,22 +2075,112 @@ function buildRacePayload() {
     defaultRadiusMeters: editorState.defaultRadiusMeters,
     mapFile: editorState.mapFile,
     bounds: editorState.bounds,
+    ...uploadMeta,
     controls: editorState.controls,
     updatedAt: new Date().toISOString()
   };
 }
 
+async function publishRaceToGitHub() {
+  const payload = buildRacePayload();
+  if (!payload) return;
+
+  const repo = normalizeGitHubRepo($('ed-gh-repo').value);
+  const branch = $('ed-gh-branch').value.trim() || 'main';
+  const token = $('ed-gh-token').value.trim();
+
+  if (!repo) {
+    showToast('Zadej repozitář ve tvaru vlastnik/nazev (např. sajmon1tram/Orientacni_beh).');
+    return;
+  }
+  if (!token) {
+    showToast('Vlož Fine-grained GitHub token (uloží se jen lokálně v tomto prohlížeči).');
+    return;
+  }
+
+  editorState.ghRepo = repo;
+  editorState.ghBranch = branch;
+  editorState.ghToken = token;
+  writeLocal(STORAGE_KEYS.ghRepo, repo);
+  writeLocal(STORAGE_KEYS.ghBranch, branch);
+  writeLocal(STORAGE_KEYS.ghToken, token);
+
+  const badge = $('ed-gh-status');
+  badge.className = 'badge badge-info';
+  badge.textContent = 'Nahrávám na GitHub…';
+
+  setBusy('Nahrávám závod rovnou na GitHub…');
+  try {
+    const uploadMap = payload.mapSource === 'offline-image' && $('ed-gh-upload-map').checked;
+    if (uploadMap) {
+      const imgB64 = dataUrlToBase64(editorState.mapDataUrl);
+      if (!imgB64) throw new Error('Chybí data obrázku mapy.');
+      if (imgB64.length > 25 * 1024 * 1024) {
+        throw new Error('Obrázek mapy je příliš velký (nad ~18 MB) — zmenši ho před nahráním.');
+      }
+      setBusy(`Nahrávám obrázek mapy (${payload.mapFile}) na GitHub…`);
+      await githubPutFile({
+        repo,
+        branch,
+        token,
+        path: payload.mapFile,
+        base64Content: imgB64,
+        message: `Aktualizace mapy ${payload.mapFile} (${payload.code})`
+      });
+    }
+
+    setBusy('Nahrávám race.json na GitHub…');
+    const jsonStr = JSON.stringify(payload, null, 2);
+    await githubPutFile({
+      repo,
+      branch,
+      token,
+      path: 'race.json',
+      base64Content: utf8ToBase64(jsonStr),
+      message: `Aktualizace race.json (${payload.code})`
+    });
+
+    // Uložit i lokálně pro okamžitý test bez čekání
+    currentRace = payload;
+    if (payload.mapSource === 'offline-image') {
+      currentMapDataUrl = editorState.mapDataUrl;
+      await DB.set('mapDataUrl', currentMapDataUrl);
+    }
+    await DB.set('raceConfig', currentRace);
+
+    badge.className = 'badge badge-ok';
+    badge.textContent = uploadMap
+      ? `✅ Nahráno (${payload.mapFile} + race.json). Pages se obnoví cca za 30–60 s.`
+      : '✅ race.json nahrán! GitHub Pages se obnoví cca za 30–60 s.';
+    showToast('Závod byl úspěšně publikován na GitHub!', 4500);
+  } catch (err) {
+    badge.className = 'badge badge-err';
+    badge.textContent = err.message || 'Nahrání na GitHub selhalo';
+    showToast(err.message || 'Nahrání na GitHub selhalo.', 5000);
+  } finally {
+    setBusy(null);
+  }
+}
+
 // =========================================================
-// 9. Propojení událostí tlačítek
+// 11. Propojení událostí tlačítek
 // =========================================================
 function bindEvents() {
   $('nickname').addEventListener('input', renderHome);
+  $('upload-pin').addEventListener('input', renderHome);
   $('btn-refresh-race').addEventListener('click', () => fetchHostedRace(true));
   $('btn-start').addEventListener('click', startNewRun);
   $('btn-resume').addEventListener('click', () => {
     if (activeRun && !activeRun.finishedAt) openRaceView();
   });
   $('btn-open-editor').addEventListener('click', openEditor);
+
+  window.addEventListener('online', () => {
+    if (activeRun && (getPendingCheckinsCount(activeRun) > 0 || hasPendingFinishUpload(activeRun))) {
+      showToast('Signál obnoven — odesílám čekající fotky…');
+      flushUploadQueue(false);
+    }
+  });
 
   $('btn-import-race').addEventListener('click', () => $('import-race-input').click());
   $('import-race-input').addEventListener('change', async (e) => {
@@ -1612,6 +2234,7 @@ function bindEvents() {
   });
 
   // Závodní pohled
+  $('upload-badge').addEventListener('click', () => flushUploadQueue(true));
   $('btn-r-zoom-in').addEventListener('click', () => {
     if (isRaceOnline(activeRun?.race)) raceLeaflet?.zoomIn();
     else raceMap.zoomCenter(1.3);
@@ -1662,6 +2285,15 @@ function bindEvents() {
   });
 
   // Cíl a sdílení
+  $('btn-retry-uploads').addEventListener('click', async () => {
+    if (!activeRun) return;
+    if (!$('finish-pin-wrap').classList.contains('hidden')) {
+      activeRun.uploadPin = $('finish-pin').value.trim();
+      activeRun.finishUploadCode = '';
+      await DB.set('activeRun', activeRun);
+    }
+    flushUploadQueue(true);
+  });
   $('btn-share-html').addEventListener('click', shareHtmlReport);
   $('btn-download-html').addEventListener('click', () => {
     downloadFile(getReportFilename('html'), buildHtmlReport(), 'text/html;charset=utf-8');
@@ -1675,9 +2307,17 @@ function bindEvents() {
     }
   });
   $('btn-download-json').addEventListener('click', () => {
-    downloadFile(getReportFilename('json'), JSON.stringify(activeRun, null, 2), 'application/json');
+    const safeRun = { ...activeRun };
+    delete safeRun.uploadPin;
+    downloadFile(getReportFilename('json'), JSON.stringify(safeRun, null, 2), 'application/json');
   });
   $('btn-new-run').addEventListener('click', async () => {
+    const pending = getPendingCheckinsCount(activeRun);
+    const finishPending = hasPendingFinishUpload(activeRun);
+    if (pending > 0 || finishPending) {
+      const ok = confirm(`Ještě nebylo odesláno pořadateli (${pending} fotek${finishPending ? ' + cílový souhrn' : ''}). Opravdu chceš data smazat a vrátit se na úvod?`);
+      if (!ok) return;
+    }
     activeRun = null;
     await DB.del('activeRun');
     renderHome();
@@ -1700,7 +2340,7 @@ function bindEvents() {
       showToast('Vlož svůj API klíč z developer.mapy.com.');
       return;
     }
-    try { localStorage.setItem(API_KEY_STORAGE, editorState.mapyApiKey); } catch {}
+    writeLocal(STORAGE_KEYS.mapyApiKey, editorState.mapyApiKey);
     ensureEditorLeaflet(true);
     renderEditorMapAndList();
   });
@@ -1765,6 +2405,45 @@ function bindEvents() {
     setEditorTool('calA');
   });
 
+  // Test spojení na Google Apps Script a odkaz s PINem
+  $('btn-ed-test-upload').addEventListener('click', async () => {
+    const url = $('ed-upload-url').value.trim();
+    const pin = $('ed-upload-pin-helper').value.trim();
+    const status = $('ed-upload-status');
+    if (!isValidHttpsUrl(url)) {
+      status.className = 'badge badge-err';
+      status.textContent = 'Vlož platnou HTTPS adresu Apps Scriptu.';
+      return;
+    }
+    status.className = 'badge badge-info';
+    status.textContent = 'Testuji spojení…';
+    try {
+      await postToAppsScript(url, { action: 'ping', pin }, 15000);
+      status.className = 'badge badge-ok';
+      status.textContent = '✅ Spojení i PIN fungují správně!';
+      showToast('Google Apps Script odpověděl OK.');
+    } catch (err) {
+      status.className = 'badge badge-err';
+      status.textContent = err.message || 'Spojení selhalo';
+      showToast(err.message || 'Spojení selhalo', 5000);
+    }
+  });
+
+  $('btn-ed-copy-pin-link').addEventListener('click', async () => {
+    const pin = $('ed-upload-pin-helper').value.trim();
+    const base = window.location.origin + window.location.pathname;
+    const link = pin ? `${base}?pin=${encodeURIComponent(pin)}` : base;
+    try {
+      await navigator.clipboard.writeText(link);
+      showToast(pin ? 'Odkaz s předvyplněným PINem zkopírován!' : 'Základní odkaz zkopírován.');
+    } catch {
+      prompt('Zkopíruj odkaz pro běžce:', link);
+    }
+  });
+
+  // GitHub přímé publikování & ruční export
+  $('btn-ed-publish-gh').addEventListener('click', publishRaceToGitHub);
+
   $('btn-ed-export-gh').addEventListener('click', () => {
     const payload = buildRacePayload();
     if (!payload) return;
@@ -1800,6 +2479,8 @@ function bindEvents() {
       await DB.set('mapDataUrl', currentMapDataUrl);
     }
     await DB.set('raceConfig', currentRace);
+    const pinHelper = $('ed-upload-pin-helper').value.trim();
+    if (pinHelper && !$('upload-pin').value) $('upload-pin').value = pinHelper;
     renderHome();
     showView('view-home');
     showToast('Závod je uložený pro test — zadej přezdívku a dej Start!');

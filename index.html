@@ -29,7 +29,7 @@
       <header class="hero">
         <img src="./icon.svg" alt="Ikona lampionu" class="hero-icon" width="64" height="64">
         <h1>Orienťák Offline</h1>
-        <p class="subtitle">Mapa z Mapy.com (offline obrázek nebo online Leaflet), focení kontrol bez QR kódu a report v cíli.</p>
+        <p class="subtitle">Mapa z Mapy.com (offline obrázek nebo online Leaflet), focení kontrol bez QR kódu a automatické odesílání pořadateli.</p>
       </header>
 
       <section class="card">
@@ -39,10 +39,17 @@
         </div>
         <h2 id="race-title-home" class="race-title">Žádný závod zatím nenačten</h2>
         <p id="race-meta-home" class="muted small">Nahraj <code>race.json</code> (+ případně mapu) do repozitáře, nebo použij Editor trati níže.</p>
+        <p id="race-upload-home" class="upload-note hidden">Fotky z kontrol se průběžně samy odesílají pořadateli (i zpětně po obnovení signálu).</p>
 
         <div class="field">
           <label for="nickname">Tvoje přezdívka</label>
           <input id="nickname" type="text" maxlength="40" placeholder="např. Šimon" autocomplete="nickname">
+        </div>
+
+        <div id="home-pin-wrap" class="field hidden">
+          <label for="upload-pin">Kód závodu (PIN od pořadatele)</label>
+          <input id="upload-pin" type="password" inputmode="text" maxlength="40" placeholder="PIN pro odesílání fotek" autocomplete="off">
+          <span id="home-pin-hint" class="muted tiny">Pokud jsi dostal odkaz s PINem, vyplní se sám.</span>
         </div>
 
         <button id="btn-start" class="btn btn-primary btn-block" type="button" disabled>Start závodu</button>
@@ -68,6 +75,7 @@
       <div class="topbar-group">
         <span id="race-timer" class="mono timer">00:00</span>
         <span id="race-progress" class="badge badge-info">0/0</span>
+        <button id="upload-badge" class="badge badge-muted badge-btn hidden" type="button" title="Stav odesílání fotek (klepnutím odešleš čekající)">↑ 0</button>
       </div>
       <div class="topbar-group">
         <span id="gps-badge" class="badge badge-muted">GPS…</span>
@@ -119,8 +127,21 @@
         <div class="stat-card"><span class="stat-val text-warn" id="stat-flag">0</span><span class="stat-lbl">K ověření</span></div>
       </section>
 
+      <section id="finish-upload-card" class="card stack-sm hidden">
+        <div class="badge-row">
+          <h3 style="margin:0">Odeslání pořadateli (Google Drive)</h3>
+          <span id="finish-upload-badge" class="badge badge-muted">Čeká…</span>
+        </div>
+        <p id="finish-upload-status" class="muted small" style="margin:0"></p>
+        <div id="finish-pin-wrap" class="field hidden">
+          <label for="finish-pin">PIN závodu (oprava při chybě PINu)</label>
+          <input id="finish-pin" type="password" inputmode="text" maxlength="40" placeholder="Zadej správný PIN" autocomplete="off">
+        </div>
+        <button id="btn-retry-uploads" class="btn btn-primary btn-block hidden" type="button">Odeslat neodeslané fotky</button>
+      </section>
+
       <section class="card stack-sm">
-        <button id="btn-share-html" class="btn btn-primary btn-block" type="button">Sdílet report s fotkami (.html)</button>
+        <button id="btn-share-html" class="btn btn-secondary btn-block" type="button">Sdílet záložní report s fotkami (.html)</button>
         <button id="btn-download-html" class="btn btn-secondary btn-block" type="button">Stáhnout report (.html)</button>
         <button id="btn-copy-text" class="btn btn-secondary btn-block" type="button">Kopírovat text pro WhatsApp</button>
         <button id="btn-download-json" class="btn btn-outline btn-block" type="button">Stáhnout data (.json)</button>
@@ -153,7 +174,7 @@
       <header class="editor-head">
         <div>
           <h1>Editor trati</h1>
-          <p class="muted small">Vyber živou mapu Mapy.com (Leaflet) pro rychlé naklikání kontrol, nebo offline obrázek mapy.</p>
+          <p class="muted small">Vyber živou mapu Mapy.com (Leaflet) nebo offline obrázek, nastav Google Drive pro fotky a publikuj rovnou na GitHub.</p>
         </div>
         <div class="topbar-group">
           <button id="btn-ed-load-current" class="btn btn-secondary btn-sm" type="button">Načíst aktuální závod</button>
@@ -271,11 +292,55 @@
           </section>
 
           <section class="card stack-sm">
-            <h3>4. Export a test</h3>
-            <button id="btn-ed-export-gh" class="btn btn-primary btn-block" type="button">Stáhnout race.json (pro GitHub Pages)</button>
+            <h3>4. Odesílání fotek na Google Drive</h3>
+            <p class="muted tiny">Vlož URL nasazené Web App z Google Apps Scriptu (musí začínat <code>https://script.google.com/</code>). Když pole necháš prázdné, běžci sdílejí report ručně.</p>
+            <div class="field">
+              <label for="ed-upload-url">URL Google Apps Scriptu (Web App)</label>
+              <input id="ed-upload-url" type="url" placeholder="https://script.google.com/macros/s/.../exec" autocomplete="off" spellcheck="false">
+            </div>
+            <label class="checkbox-row">
+              <input id="ed-upload-pin-required" type="checkbox" checked>
+              <span>Vyžadovat od běžců PIN závodu před startem</span>
+            </label>
+            <div class="field">
+              <label for="ed-upload-pin-helper">PIN pro test a odkaz (neukládá se do <code>race.json</code>)</label>
+              <input id="ed-upload-pin-helper" type="password" inputmode="text" placeholder="Stejný PIN jako v Apps Scriptu" autocomplete="off">
+            </div>
+            <div class="row-2">
+              <button id="btn-ed-test-upload" class="btn btn-secondary btn-sm" type="button">Otestovat spojení</button>
+              <button id="btn-ed-copy-pin-link" class="btn btn-outline btn-sm" type="button">Kopírovat odkaz s PINem</button>
+            </div>
+            <span id="ed-upload-status" class="badge badge-muted">Zatím neotestováno</span>
+          </section>
+
+          <section class="card stack-sm">
+            <h3>5. Publikovat na GitHub a export</h3>
+            <p class="muted tiny">Token se ukládá <strong>jen v tomto prohlížeči</strong> (<code>localStorage</code>) a nikdy se nedává do <code>race.json</code>. Použij <em>Fine-grained token</em> jen pro repozitář <code>Orientacni_beh</code> s oprávněním <em>Contents: Read and write</em>.</p>
+            <div class="row-2">
+              <div class="field">
+                <label for="ed-gh-repo">Repozitář</label>
+                <input id="ed-gh-repo" type="text" value="sajmon1tram/Orientacni_beh" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="field">
+                <label for="ed-gh-branch">Větev</label>
+                <input id="ed-gh-branch" type="text" value="main" autocomplete="off" spellcheck="false">
+              </div>
+            </div>
+            <div class="field">
+              <label for="ed-gh-token">GitHub token (lokální)</label>
+              <input id="ed-gh-token" type="password" placeholder="github_pat_..." autocomplete="off" spellcheck="false">
+            </div>
+            <label id="ed-gh-upload-map-wrap" class="checkbox-row hidden">
+              <input id="ed-gh-upload-map" type="checkbox" checked>
+              <span>Nahrát na GitHub i obrázek offline mapy</span>
+            </label>
+            <button id="btn-ed-publish-gh" class="btn btn-primary btn-block" type="button">Nahrát rovnou na GitHub</button>
+            <span id="ed-gh-status" class="badge badge-muted">Připraveno k publikování</span>
+            <hr class="sep">
+            <button id="btn-ed-export-gh" class="btn btn-secondary btn-block" type="button">Stáhnout race.json ručně</button>
             <button id="btn-ed-export-bundle" class="btn btn-secondary btn-block" type="button">Stáhnout celý balíček i s mapou (.json)</button>
             <button id="btn-ed-test" class="btn btn-accent btn-block" type="button">Otestovat hned v režimu běžce</button>
-            <p class="muted tiny">Pozor: u online režimu se API klíč uloží do <code>race.json</code> — určitě ho v portálu Mapy.com omez na doménu <code>sajmon1tram.github.io</code>.</p>
+            <p class="muted tiny">Pozor: u online režimu se Mapy.com API klíč uloží do <code>race.json</code> — omez ho v portálu Mapy.com na doménu <code>sajmon1tram.github.io</code>.</p>
           </section>
         </div>
 
