@@ -901,6 +901,7 @@ const editorState = {
   title: 'Nový orientační běh',
   code: 'TRAT-1',
   mode: 'ordered',
+  skipPolicy: 'locked',
   mapSource: 'online-mapy',
   mapyApiKey: '',
   mapyLayer: 'outdoor',
@@ -1073,7 +1074,15 @@ function renderHome() {
     badge.textContent = online ? 'Online mapa (Mapy.com)' : 'Připraveno offline';
     $('race-title-home').textContent = currentRace.title;
     const modeLbl = currentRace.mode === 'scorelauf' ? 'libovolné pořadí' : 'pevné pořadí';
-    $('race-meta-home').textContent = `${currentRace.controls.length} kontrol • ${modeLbl} • tolerance ${currentRace.defaultRadiusMeters} m`;
+    const skipPolicy = getSkipPolicy(currentRace);
+    const skipLbl = currentRace.mode === 'scorelauf'
+      ? ''
+      : skipPolicy === 'locked'
+        ? ' • nevratné přeskočení'
+        : skipPolicy === 'allow-return-flagged'
+          ? ' • návrat označen'
+          : ' • bez přeskakování';
+    $('race-meta-home').textContent = `${currentRace.controls.length} kontrol • ${modeLbl}${skipLbl} • tolerance ${currentRace.defaultRadiusMeters} m`;
   } else {
     badge.className = 'badge badge-muted';
     badge.textContent = 'Chybí mapa';
@@ -1133,7 +1142,8 @@ async function startNewRun() {
     finishUploadStatus: uploadUrl ? 'pending' : 'local-only',
     finishUploadError: '',
     checkins: [],
-    skippedIds: []
+    skippedIds: [],
+    skipHistory: {}
   };
   await DB.set('activeRun', activeRun);
   openRaceView();
@@ -1293,8 +1303,62 @@ function updateTimer() {
   $('race-timer').textContent = formatDuration(elapsed);
 }
 
+const SKIP_POLICY_HINTS = {
+  locked: 'Po potvrzení přeskočení se tlačítko Vyfotit u této kontroly trvale zamkne.',
+  'allow-return-flagged': 'Běžec se může vrátit. Pokud mezitím vyfotí další kontrolu, fotka dostane trvalou poznámku „Mimo pořadí — po přeskočení“.',
+  disabled: 'Tlačítko Přeskočit je skryté — běžec musí kontroly fotit přesně podle pořadí.'
+};
+
+function getSkipPolicy(race) {
+  if (!race || race.mode === 'scorelauf') return 'disabled';
+  const raw = race.skipPolicy;
+  if (raw === 'locked' || raw === 'allow-return-flagged' || raw === 'disabled') return raw;
+  return 'allow-return-flagged';
+}
+
 function getSkippedSet() {
   return new Set(Array.isArray(activeRun?.skippedIds) ? activeRun.skippedIds : []);
+}
+
+function ensureSkipHistory() {
+  if (!activeRun) return {};
+  if (!activeRun.skipHistory || typeof activeRun.skipHistory !== 'object') {
+    activeRun.skipHistory = {};
+  }
+  return activeRun.skipHistory;
+}
+
+function isControlBypassed(ctrlId) {
+  if (!activeRun || activeRun.race?.mode !== 'ordered') return false;
+  const hist = activeRun.skipHistory?.[String(ctrlId)];
+  if (hist?.bypassed) return true;
+  const ctrlIdx = activeRun.race.controls.findIndex((c) => c.id === ctrlId);
+  if (ctrlIdx < 0) return false;
+  const skippedIds = getSkippedSet();
+  if (!skippedIds.has(ctrlId) && !hist) return false;
+  // Pojistka i pro běhy rozběhnuté ve starší verzi: pokud už je vyfocená pozdější kontrola
+  return activeRun.checkins.some((c) => {
+    const otherIdx = activeRun.race.controls.findIndex((k) => k.id === c.controlId);
+    return otherIdx > ctrlIdx;
+  });
+}
+
+function markBypassedSkips(capturedCtrlId) {
+  if (!activeRun || activeRun.race?.mode !== 'ordered') return;
+  const hist = ensureSkipHistory();
+  const capturedIdx = activeRun.race.controls.findIndex((c) => c.id === capturedCtrlId);
+  const doneIds = new Set(activeRun.checkins.map((c) => c.controlId));
+  const skippedIds = Array.isArray(activeRun.skippedIds) ? activeRun.skippedIds : [];
+
+  skippedIds.forEach((sId) => {
+    if (sId === capturedCtrlId || doneIds.has(sId)) return;
+    const sIdx = activeRun.race.controls.findIndex((c) => c.id === sId);
+    if (sIdx >= 0 && sIdx < capturedIdx) {
+      const key = String(sId);
+      const prev = hist[key] || { skippedAt: new Date().toISOString() };
+      hist[key] = { ...prev, bypassed: true };
+    }
+  });
 }
 
 function getNextOrderedControlId() {
@@ -1315,13 +1379,19 @@ function getUncheckedSkippedControls() {
 
 async function skipControl(ctrlId) {
   if (!activeRun) return;
+  const skipPolicy = getSkipPolicy(activeRun.race);
+  if (activeRun.race.mode !== 'ordered' || skipPolicy === 'disabled') {
+    showToast('Přeskakování kontrol je v tomto závodu zakázáno.');
+    return;
+  }
   const idx = activeRun.race.controls.findIndex((c) => c.id === ctrlId);
   if (idx < 0) return;
   const ctrl = activeRun.race.controls[idx];
   const doneIds = new Set(activeRun.checkins.map((c) => c.controlId));
-  if (doneIds.has(ctrlId)) return;
+  if (doneIds.has(ctrlId) || ctrlId !== getNextOrderedControlId()) return;
 
   if (!Array.isArray(activeRun.skippedIds)) activeRun.skippedIds = [];
+  const hist = ensureSkipHistory();
   const ctrlLabel = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
 
   const futureNext = activeRun.race.controls.find(
@@ -1330,45 +1400,72 @@ async function skipControl(ctrlId) {
   const nextIdx = futureNext ? activeRun.race.controls.indexOf(futureNext) : -1;
   const nextLabel = futureNext ? `${nextIdx + 1}. ${futureNext.name || futureNext.code || 'Kontrola'}` : null;
 
+  const warningNote = skipPolicy === 'locked'
+    ? 'POZOR: Přeskočení je NEVRATNÉ — tuto kontrolu už nepůjde později vyfotit ani vrátit!'
+    : 'Pokud mezitím vyfotíš další kontrolu a pak se k ní vrátíš, bude ve výsledcích trvale označena „Mimo pořadí — po přeskočení“.';
+
   const msg = nextLabel
-    ? `Přeskočit kontrolu „${ctrlLabel}“ a přejít na další („${nextLabel}“)?\nPozději se k ní můžeš kdykoliv vrátit a vyfotit ji.`
-    : `Přeskočit poslední zbývající kontrolu „${ctrlLabel}“?\nPozději se k ní můžeš kdykoliv vrátit a vyfotit ji.`;
+    ? `Přeskočit kontrolu „${ctrlLabel}“ a přejít na další („${nextLabel}“)?\n${warningNote}`
+    : `Přeskočit poslední zbývající kontrolu „${ctrlLabel}“?\n${warningNote}`;
   if (!confirm(msg)) return;
 
   if (!activeRun.skippedIds.includes(ctrlId)) {
     activeRun.skippedIds.push(ctrlId);
   }
+  hist[String(ctrlId)] = { skippedAt: new Date().toISOString(), bypassed: Boolean(hist[String(ctrlId)]?.bypassed) };
+
   await DB.set('activeRun', activeRun);
   renderRaceControls();
   renderRaceMarkers();
 
+  const skipVerb = skipPolicy === 'locked' ? 'nevratně přeskočena' : 'přeskočena';
   if (futureNext) {
     focusRacePoint(Number(futureNext.lat), Number(futureNext.lon));
     const nextEl = $('controls-list').querySelector('.control-item.is-next');
     if (nextEl) nextEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} přeskočena → další je ${futureNext.code || 'K' + (nextIdx + 1)}.`, 4000);
+    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} ${skipVerb} → další je ${futureNext.code || 'K' + (nextIdx + 1)}.`, 4000);
   } else {
-    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} přeskočena — další kontroly nezbývají, můžeš do cíle.`, 4000);
+    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} ${skipVerb} — další kontroly nezbývají, můžeš do cíle.`, 4000);
   }
 }
 
 async function unskipControl(ctrlId) {
   if (!activeRun || !Array.isArray(activeRun.skippedIds)) return;
+  if (getSkipPolicy(activeRun.race) !== 'allow-return-flagged') {
+    showToast('V tomto závodu je přeskočení nevratné.');
+    return;
+  }
   const idx = activeRun.race.controls.findIndex((c) => c.id === ctrlId);
   const ctrl = idx >= 0 ? activeRun.race.controls[idx] : null;
+  const bypassed = isControlBypassed(ctrlId);
+
   activeRun.skippedIds = activeRun.skippedIds.filter((id) => id !== ctrlId);
+  const hist = ensureSkipHistory();
+  if (bypassed) {
+    hist[String(ctrlId)] = { ...(hist[String(ctrlId)] || { skippedAt: new Date().toISOString() }), bypassed: true };
+  } else {
+    delete hist[String(ctrlId)];
+  }
+
   await DB.set('activeRun', activeRun);
   renderRaceControls();
   renderRaceMarkers();
   if (ctrl) {
     focusRacePoint(Number(ctrl.lat), Number(ctrl.lon));
-    showToast(`Kontrola ${ctrl.code || 'K' + (idx + 1)} vrácena do pořadí.`);
+    const codeLabel = ctrl.code || `K${idx + 1}`;
+    showToast(
+      bypassed
+        ? `Kontrola ${codeLabel} vrácena (při vyfocení bude označena „Mimo pořadí — po přeskočení“).`
+        : `Kontrola ${codeLabel} vrácena do pořadí.`,
+      4000
+    );
   }
 }
 
 function renderRaceMarkers() {
   if (!activeRun) return;
   const { bounds, controls, mode, showPlayerGps } = activeRun.race;
+  const skipPolicy = getSkipPolicy(activeRun.race);
   const doneMap = new Map(activeRun.checkins.map((c) => [c.controlId, c]));
   const skippedIds = getSkippedSet();
   const nextId = mode === 'ordered' ? getNextOrderedControlId() : null;
@@ -1403,8 +1500,9 @@ function renderRaceMarkers() {
       const check = doneMap.get(ctrl.id);
       const isSkipped = !check && skippedIds.has(ctrl.id);
       const cls = ['map-marker', 'leaflet-ctrl-marker'];
+      const isSkipLocked = isSkipped && skipPolicy === 'locked';
       if (check) cls.push(check.status === 'ok' ? 'done-ok' : 'done-flag');
-      else if (isSkipped) cls.push('skipped');
+      else if (isSkipped) cls.push('skipped', ...(isSkipLocked ? ['skipped-locked'] : []));
       else if (ctrl.id === nextId) cls.push('next');
 
       const icon = L.divIcon({
@@ -1414,10 +1512,15 @@ function renderRaceMarkers() {
         iconAnchor: [14, 14]
       });
 
+      const skipNote = isSkipLocked
+        ? ' (nevratně přeskočeno)'
+        : isSkipped
+          ? (isControlBypassed(ctrl.id) ? ' (přeskočeno — návrat mimo pořadí)' : ' (přeskočeno)')
+          : '';
       L.marker([ctrl.lat, ctrl.lon], { icon })
         .on('click', () => {
           raceLeaflet.setView([ctrl.lat, ctrl.lon], Math.max(raceLeaflet.getZoom(), 16));
-          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${isSkipped ? ' (přeskočeno)' : ''}`);
+          showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
         })
         .addTo(raceLeafletMarkers);
     });
@@ -1472,17 +1575,24 @@ function renderRaceMarkers() {
     el.style.top = `${fy * 100}%`;
     const check = doneMap.get(ctrl.id);
     const isSkipped = !check && skippedIds.has(ctrl.id);
+    const isSkipLocked = isSkipped && skipPolicy === 'locked';
     if (check) {
       el.classList.add(check.status === 'ok' ? 'done-ok' : 'done-flag');
     } else if (isSkipped) {
       el.classList.add('skipped');
+      if (isSkipLocked) el.classList.add('skipped-locked');
     } else if (ctrl.id === nextId) {
       el.classList.add('next');
     }
+    const skipNote = isSkipLocked
+      ? ' (nevratně přeskočeno)'
+      : isSkipped
+        ? (isControlBypassed(ctrl.id) ? ' (přeskočeno — návrat mimo pořadí)' : ' (přeskočeno)')
+        : '';
     el.addEventListener('click', (e) => {
       e.stopPropagation();
       raceMap.centerOnFrac(fx, fy);
-      showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${isSkipped ? ' (přeskočeno)' : ''}`);
+      showToast(`${ctrl.code || 'K' + (idx + 1)}: ${ctrl.name || ''}${ctrl.hint ? ' — ' + ctrl.hint : ''}${skipNote}`);
     });
     layer.appendChild(el);
   });
@@ -1510,6 +1620,7 @@ function getUploadTagInfo(check) {
 function renderRaceControls() {
   if (!activeRun) return;
   const { controls, mode } = activeRun.race;
+  const skipPolicy = getSkipPolicy(activeRun.race);
   const doneMap = new Map(activeRun.checkins.map((c) => [c.controlId, c]));
   const skippedIds = getSkippedSet();
   const nextId = mode === 'ordered' ? getNextOrderedControlId() : null;
@@ -1553,30 +1664,38 @@ function renderRaceControls() {
   controls.forEach((ctrl, idx) => {
     const check = doneMap.get(ctrl.id);
     const isSkipped = !check && skippedIds.has(ctrl.id);
+    const isSkipLocked = isSkipped && skipPolicy === 'locked';
+    const isBypassed = !check && isControlBypassed(ctrl.id);
     const isNext = mode === 'ordered' && !check && !isSkipped && ctrl.id === nextId;
-    const locked = mode === 'ordered' && !check && !isSkipped && !isNext;
+    const locked = (mode === 'ordered' && !check && !isSkipped && !isNext) || isSkipLocked;
 
     const item = document.createElement('div');
     item.className = 'control-item';
     if (check) item.classList.add(check.status === 'ok' ? 'is-ok' : 'is-flag');
-    else if (isSkipped) item.classList.add('is-skipped');
+    else if (isSkipped) item.classList.add('is-skipped', ...(isSkipLocked ? ['is-locked'] : []));
     else if (isNext) item.classList.add('is-next');
 
     const info = document.createElement('div');
     info.className = 'control-info';
     const label = `${idx + 1}. ${ctrl.name || ctrl.code || 'Kontrola'}`;
     const upTag = getUploadTagInfo(check);
-    info.innerHTML = `
-      <div class="control-name">${escapeHtml(label)}</div>
-      <div class="control-hint">${escapeHtml(
-        check
-          ? (check.status === 'ok'
-              ? `OK (${check.distanceM ?? '?'} m, ±${check.accuracyM ?? '?'} m)`
-              : `⚠️ ${check.reason}`)
+    const hintText = check
+      ? (check.status === 'ok'
+          ? `OK (${check.distanceM ?? '?'} m, ±${check.accuracyM ?? '?'} m)`
+          : `⚠️ ${check.reason}`)
+      : isSkipLocked
+        ? `Nevratně přeskočeno${ctrl.hint ? ' • ' + ctrl.hint : ''}`
+        : (isSkipped && isBypassed)
+          ? 'Přeskočeno — při návratu bude označeno „Mimo pořadí“'
           : isSkipped
             ? `Přeskočeno${ctrl.hint ? ' • ' + ctrl.hint : ' — můžeš se k ní vrátit'}`
-            : (ctrl.hint || 'Vyfoť fyzickou značku u kontroly')
-      )}</div>
+            : isBypassed
+              ? `Při vyfocení bude označeno „Mimo pořadí“${ctrl.hint ? ' • ' + ctrl.hint : ''}`
+              : (ctrl.hint || 'Vyfoť fyzickou značku u kontroly');
+
+    info.innerHTML = `
+      <div class="control-name">${escapeHtml(label)}</div>
+      <div class="control-hint">${escapeHtml(hintText)}</div>
       ${upTag ? `<div class="upload-tag ${upTag.cls}">${escapeHtml(upTag.text)}</div>` : ''}
     `;
 
@@ -1586,22 +1705,23 @@ function renderRaceControls() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `btn btn-sm ${(check || isSkipped) ? 'btn-outline' : 'btn-primary'}`;
-    btn.textContent = check ? 'Přefotit' : (locked ? 'Po pořadí' : 'Vyfotit');
+    btn.textContent = check ? 'Přefotit' : (isSkipLocked ? 'Přeskočeno' : (locked ? 'Po pořadí' : 'Vyfotit'));
     btn.disabled = locked;
     btn.addEventListener('click', () => {
+      if (isSkipLocked) return;
       pendingControlId = ctrl.id;
       $('camera-input').click();
     });
     actions.appendChild(btn);
 
-    if (isNext) {
+    if (isNext && skipPolicy !== 'disabled') {
       const skipBtn = document.createElement('button');
       skipBtn.type = 'button';
       skipBtn.className = 'btn btn-xs btn-outline';
       skipBtn.textContent = 'Přeskočit';
       skipBtn.addEventListener('click', () => skipControl(ctrl.id));
       actions.appendChild(skipBtn);
-    } else if (isSkipped) {
+    } else if (isSkipped && skipPolicy === 'allow-return-flagged') {
       const unskipBtn = document.createElement('button');
       unskipBtn.type = 'button';
       unskipBtn.className = 'btn btn-xs btn-outline';
@@ -1623,6 +1743,13 @@ async function handlePhotoCaptured(file) {
   pendingControlId = null;
   const ctrl = activeRun.race.controls.find((c) => c.id === ctrlId);
   if (!ctrl) return;
+
+  const skipPolicy = getSkipPolicy(activeRun.race);
+  const existingCheckBefore = activeRun.checkins.find((c) => c.controlId === ctrl.id);
+  if (!existingCheckBefore && getSkippedSet().has(ctrl.id) && skipPolicy === 'locked') {
+    showToast('Tato kontrola byla nevratně přeskočena a nelze ji vyfotit.');
+    return;
+  }
 
   setBusy('Komprimuji fotku a ověřuji GPS polohu…');
   try {
@@ -1653,6 +1780,18 @@ async function handlePhotoCaptured(file) {
       }
     }
 
+    const existingIdx = activeRun.checkins.findIndex((c) => c.controlId === ctrl.id);
+    const existingCheck = existingIdx >= 0 ? activeRun.checkins[existingIdx] : null;
+    const outOfOrder = Boolean(existingCheck?.outOfOrder || isControlBypassed(ctrl.id));
+    if (outOfOrder) {
+      status = 'flagged';
+      if (!gps.error && distanceM <= radius && accuracyM <= maxGoodAcc) {
+        reason = `Mimo pořadí — po přeskočení (${distanceM} m, ±${accuracyM} m)`;
+      } else {
+        reason = `Mimo pořadí — po přeskočení; ${reason}`;
+      }
+    }
+
     const hasUpload = Boolean(getRaceUploadUrl(activeRun.race));
     const entry = {
       controlId: ctrl.id,
@@ -1665,6 +1804,7 @@ async function handlePhotoCaptured(file) {
       distanceM,
       status,
       reason,
+      outOfOrder,
       photoDataUrl,
       uploadId: makeUid(),
       uploadStatus: hasUpload ? 'pending' : 'local-only',
@@ -1674,9 +1814,9 @@ async function handlePhotoCaptured(file) {
       driveUrl: ''
     };
 
-    const existingIdx = activeRun.checkins.findIndex((c) => c.controlId === ctrl.id);
     if (existingIdx >= 0) activeRun.checkins[existingIdx] = entry;
     else activeRun.checkins.push(entry);
+    markBypassedSkips(ctrl.id);
     if (Array.isArray(activeRun.skippedIds) && activeRun.skippedIds.includes(ctrl.id)) {
       activeRun.skippedIds = activeRun.skippedIds.filter((id) => id !== ctrl.id);
     }
@@ -1816,7 +1956,7 @@ function renderFinishTableAndGallery() {
       <td class="mono">${formatDuration((ms - startMs) / 1000)}</td>
       <td class="mono">${formatDuration((ms - prevMs) / 1000)}</td>
       <td>${escapeHtml(gpsText)}</td>
-      <td><span class="badge ${c.status === 'ok' ? 'badge-ok' : 'badge-warn'}">${c.status === 'ok' ? 'OK' : 'Ověřit'}</span></td>
+      <td><span class="badge ${c.status === 'ok' ? 'badge-ok' : 'badge-warn'}">${c.status === 'ok' ? 'OK' : 'Ověřit'}</span>${c.outOfOrder ? '<div class="tiny text-warn">Mimo pořadí</div>' : ''}</td>
     `;
     tbody.appendChild(tr);
     prevMs = ms;
@@ -1966,6 +2106,7 @@ function loadCurrentIntoEditor() {
   editorState.title = currentRace.title;
   editorState.code = currentRace.code;
   editorState.mode = currentRace.mode || 'ordered';
+  editorState.skipPolicy = getSkipPolicy(currentRace);
   editorState.mapSource = isRaceOnline(currentRace) ? 'online-mapy' : 'offline-image';
   if (currentRace.mapyApiKey) editorState.mapyApiKey = currentRace.mapyApiKey;
   editorState.mapyLayer = currentRace.mapyLayer || 'outdoor';
@@ -2077,10 +2218,19 @@ function addEditorControl(lat, lon) {
   renderEditorMapAndList();
 }
 
+function syncSkipPolicyUi() {
+  const isOrdered = editorState.mode === 'ordered';
+  $('ed-skip-policy-wrap').classList.toggle('hidden', !isOrdered);
+  const policy = editorState.skipPolicy || 'locked';
+  $('ed-skip-policy').value = policy;
+  $('ed-skip-policy-hint').textContent = SKIP_POLICY_HINTS[policy] || SKIP_POLICY_HINTS.locked;
+}
+
 function syncEditorInputs() {
   $('ed-title').value = editorState.title;
   $('ed-code').value = editorState.code;
   $('ed-mode').value = editorState.mode;
+  syncSkipPolicyUi();
   $('ed-map-source').value = editorState.mapSource;
   $('ed-api-key').value = editorState.mapyApiKey;
   $('ed-map-layer').value = editorState.mapyLayer;
@@ -2375,6 +2525,7 @@ function buildRacePayload() {
   editorState.title = $('ed-title').value.trim() || 'Orientační běh';
   editorState.code = $('ed-code').value.trim() || 'TRAT-1';
   editorState.mode = $('ed-mode').value;
+  editorState.skipPolicy = $('ed-skip-policy').value || 'locked';
   editorState.mapSource = $('ed-map-source').value;
   editorState.mapyApiKey = $('ed-api-key').value.trim();
   editorState.mapyLayer = $('ed-map-layer').value;
@@ -2418,6 +2569,7 @@ function buildRacePayload() {
       code: editorState.code,
       title: editorState.title,
       mode: editorState.mode,
+      skipPolicy: editorState.mode === 'ordered' ? editorState.skipPolicy : 'disabled',
       mapSource: 'online-mapy',
       mapyApiKey: editorState.mapyApiKey,
       mapyLayer: editorState.mapyLayer,
@@ -2446,6 +2598,7 @@ function buildRacePayload() {
     code: editorState.code,
     title: editorState.title,
     mode: editorState.mode,
+    skipPolicy: editorState.mode === 'ordered' ? editorState.skipPolicy : 'disabled',
     mapSource: 'offline-image',
     showPlayerGps: editorState.showPlayerGps,
     defaultRadiusMeters: editorState.defaultRadiusMeters,
@@ -2704,6 +2857,14 @@ function bindEvents() {
   // Editor
   $('btn-ed-back').addEventListener('click', () => { renderHome(); showView('view-home'); });
   $('btn-ed-load-current').addEventListener('click', loadCurrentIntoEditor);
+  $('ed-mode').addEventListener('change', (e) => {
+    editorState.mode = e.target.value;
+    syncSkipPolicyUi();
+  });
+  $('ed-skip-policy').addEventListener('change', (e) => {
+    editorState.skipPolicy = e.target.value;
+    syncSkipPolicyUi();
+  });
   $('ed-map-source').addEventListener('change', (e) => {
     editorState.mapSource = e.target.value;
     syncEditorInputs();

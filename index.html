@@ -208,6 +208,15 @@
                 <option value="scorelauf">Libovolné (Scorelauf)</option>
               </select>
             </div>
+            <div class="field" id="ed-skip-policy-wrap">
+              <label for="ed-skip-policy">Přeskakování kontrol</label>
+              <select id="ed-skip-policy">
+                <option value="locked">Nevratné (po přeskočení nejde vyfotit)</option>
+                <option value="allow-return-flagged">Návrat povolen (trvale označit „Mimo pořadí“)</option>
+                <option value="disabled">Zakázáno (striktně po pořadí)</option>
+              </select>
+              <p class="muted tiny" id="ed-skip-policy-hint"></p>
+            </div>
             <div class="field">
               <label for="ed-map-source">Mapový podklad závodu</label>
               <select id="ed-map-source">
